@@ -4,6 +4,7 @@ PowerShell script for **ArchiSteamFarm (ASF)** + **ASFAchievementManager** plugi
 
 Originally made for personal use, later shared because it turned out to be useful for others.
 
+![](https://i.imgur.com/zKMLcbr.png)
 ---
 
 ## What this script can do
