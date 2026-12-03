@@ -78,10 +78,6 @@ https://steamcommunity.com/tradeoffer/new/?partner=132944342&token=YEz32HEo
 
 ## Instructions
 
----
-
-## 📖 Instructions
-
 <details>
 <summary><b>English</b></summary>
 
@@ -224,6 +220,8 @@ These values are saved in asf_manager_config.json so you don’t have to enter t
 6. الصق الأمر powershell -ExecutionPolicy Bypass -File .\unlock_achievements.ps1 في الطرفية.
 7. عند التشغيل الأول سيطلب منك السكربت: اسم (أسماء) بوت ASF، وSteamID64، وSteam Web API Key. تُحفظ هذه القيم في asf_manager_config.json حتى لا تضطر إلى إدخالها في كل مرة.
 8. اختر الوظيفة التي تريدها واستمتع! :)
+</details>
+
 <details>
 <summary><b>Russian (Русский)</b></summary>
 
