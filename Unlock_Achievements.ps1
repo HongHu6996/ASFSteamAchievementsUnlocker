@@ -12,7 +12,7 @@ try {
 
 # ===================== DEFAULT SETTINGS =====================
 $DefaultSettings = @{
-    BotNames               = ''                    # Example: MyBot   or  Bot1,Bot2
+    BotNames               = ''                    # Example: MyBot   or  Bot1,Bot2,Bot3
     ASFBaseUrl             = 'http://localhost:1242/Api'
     IpcPassword            = ''
     SteamApiKey            = ''
@@ -68,12 +68,12 @@ $script:PausedTime        = [TimeSpan]::Zero
 $script:PauseStarted      = $null
 $script:WorkSeconds       = 0.0
 $script:ProcessedCount    = 0
-$script:Cache             = @{ version = 8; games = @{} }
+$script:Cache             = @{ version = 9; games = @{} }
 $script:FailCounts        = @{}
 $script:LastSteamCall     = [DateTime]::MinValue
 $script:CsvWriter         = $null
 
-# Full Steam currency list (string keys to avoid PowerShell ordered hashtable bugs)
+# Full Steam currency list (string keys)
 $CurrencyNames = [ordered]@{
     '1'  = 'USD (United States Dollar)'
     '2'  = 'GBP (British Pound)'
@@ -173,7 +173,8 @@ function Ensure-Credentials {
     $needSave = $false
 
     while ([string]::IsNullOrWhiteSpace($script:Settings.BotNames)) {
-        Write-Status "Bot name(s) required. Example: MyBot   or  Bot1,Bot2" 'Yellow'
+        Write-Status "Bot name(s) required. Example: MyBot   or  Bot1,Bot2,Bot3" 'Yellow'
+        Write-Status "All listed bots will receive play/aset commands." 'DarkGray'
         $script:Settings.BotNames = Read-Host "Enter ASF bot name(s)"
         $needSave = $true
     }
@@ -181,7 +182,7 @@ function Ensure-Credentials {
 
     while (-not (Test-SteamId64 $script:Settings.SteamId64)) {
         Write-Status "SteamID64 required (17 digits, starts with 7656119...)" 'Yellow'
-        Write-Status "Find it on steamid.io or in your Steam profile URL" 'DarkGray'
+        Write-Status "Used for library scan, achievements check and inventory." 'DarkGray'
         $script:Settings.SteamId64 = Read-Host "Enter SteamID64"
         if (-not (Test-SteamId64 $script:Settings.SteamId64)) {
             Write-Status "Invalid SteamID64 format. Try again." 'Red'
@@ -241,8 +242,8 @@ function Invoke-AsfCommand([string]$Command) {
 }
 
 function Stop-AllPlaying {
-    if ($script:CurrentlyPlaying.Count -eq 0) { return }
-    Write-Status "Stopping running games..." 'Yellow'
+    if ($script:CurrentlyPlaying.Count -eq 0 -and $script:BotList.Count -eq 0) { return }
+    Write-Status "Stopping running games on all bots..." 'Yellow'
     foreach ($bot in $script:BotList) {
         try { $null = Invoke-AsfCommand "play $bot 0" } catch {}
     }
@@ -346,7 +347,7 @@ function Load-Cache {
 function Save-Cache {
     try {
         $path = Get-Path 'CacheFile'
-        $out = @{ version = 8; games = $script:Cache.games }
+        $out = @{ version = 9; games = $script:Cache.games }
         [System.IO.File]::WriteAllText($path, ($out | ConvertTo-Json -Depth 5), (New-Object System.Text.UTF8Encoding $false))
     } catch {}
 }
@@ -565,6 +566,7 @@ function Do-Unlock([string[]]$targets, [bool]$withPlay, [int]$playSeconds) {
 
     Open-LogWriter
     Write-Status "Starting unlock on $($targets.Count) games..." 'Cyan'
+    Write-Status "Commands will be sent to bots: $($script:BotList -join ', ')" 'DarkGray'
     if ($withPlay) { Write-Status "Play time per game: $playSeconds sec" 'DarkGray' }
     Show-StatusLine
 
@@ -603,7 +605,7 @@ function Do-Unlock([string[]]$targets, [bool]$withPlay, [int]$playSeconds) {
             foreach ($bot in $script:BotList) {
                 if (-not (Ensure-BotOnline $bot)) { continue }
                 $res = Invoke-AsfCommand "aset $bot $appid *"
-                Write-Log $appid 'aset' $res.Success $res.Message
+                Write-Log $appid "aset:$bot" $res.Success $res.Message
                 if ($res.Success) {
                     $okAny = $true
                     $script:SessionSuccess++
@@ -650,6 +652,7 @@ function Do-PlayFarm([string[]]$targets, [int]$playSeconds, [bool]$chunked) {
     $script:WorkSeconds = 0
 
     Write-Status "Play/Farm mode. Duration: $playSeconds sec" 'Magenta'
+    Write-Status "Bots: $($script:BotList -join ', ')" 'DarkGray'
     Show-StatusLine
 
     try {
@@ -716,31 +719,82 @@ function Do-PlayFarm([string[]]$targets, [int]$playSeconds, [bool]$chunked) {
 
 function Get-SteamInventory([string]$SteamId, [string]$AppId) {
     $headers = @{
-        'User-Agent'      = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+        'User-Agent'      = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36'
         'Accept'          = 'application/json, text/javascript, */*; q=0.01'
         'Accept-Language' = 'en-US,en;q=0.9'
-        'Referer'         = "https://steamcommunity.com/profiles/$SteamId/inventory/"
+        'Referer'         = "https://steamcommunity.com/profiles/$SteamId/inventory"
+        'Origin'          = 'https://steamcommunity.com'
+        'X-Requested-With'= 'XMLHttpRequest'
     }
 
-    $url = "https://steamcommunity.com/inventory/$SteamId/$AppId/2?l=english&count=5000"
-    try {
-        $resp = Invoke-WebRequest -Uri $url -Headers $headers -UseBasicParsing -TimeoutSec 30
-        return ($resp.Content | ConvertFrom-Json)
-    } catch {
+    # Method 1 - modern endpoint
+    $urls = @(
+        "https://steamcommunity.com/inventory/$SteamId/$AppId/2?l=english&count=2000",
+        "https://steamcommunity.com/inventory/$SteamId/$AppId/2?l=english&count=75",
+        "https://steamcommunity.com/profiles/$SteamId/inventory/json/$AppId/2/?l=english"
+    )
+
+    $lastError = $null
+    foreach ($url in $urls) {
         try {
-            $resp = Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 30
-            return ($resp.Content | ConvertFrom-Json)
+            $resp = Invoke-WebRequest -Uri $url -Headers $headers -UseBasicParsing -TimeoutSec 25
+            $json = $resp.Content | ConvertFrom-Json
+
+            # modern format
+            if ($json.success -eq $true -or $json.success -eq 1) {
+                return $json
+            }
+            # legacy format
+            if ($json.rgInventory -or $json.rgDescriptions) {
+                return $json
+            }
         } catch {
-            throw $_.Exception
+            $lastError = $_.Exception.Message
         }
+        Start-Sleep -Milliseconds 800
+    }
+
+    throw "All inventory endpoints failed. Last error: $lastError"
+}
+
+function Convert-LegacyInventory($legacy) {
+    # Convert old rgInventory format to modern-like structure
+    $descriptions = @{}
+    $assets = @()
+
+    if ($legacy.rgDescriptions) {
+        foreach ($prop in $legacy.rgDescriptions.PSObject.Properties) {
+            $d = $prop.Value
+            $key = "$($d.classid)_$($d.instanceid)"
+            $descriptions[$key] = $d
+        }
+    }
+
+    if ($legacy.rgInventory) {
+        foreach ($prop in $legacy.rgInventory.PSObject.Properties) {
+            $a = $prop.Value
+            $assets += [pscustomobject]@{
+                classid    = $a.classid
+                instanceid = $a.instanceid
+                amount     = $a.amount
+            }
+        }
+    }
+
+    return @{
+        success      = $true
+        descriptions = @($descriptions.Values)
+        assets       = $assets
+        _isLegacy    = $true
+        _descMap     = $descriptions
     }
 }
 
 function Do-InventorySnapshot {
     Write-Status ""
     Write-Status "=== Inventory Snapshot (Steam Market) ===" 'Cyan'
-    Write-Status "Your inventory must be PUBLIC, otherwise Steam returns errors." 'Yellow'
-    Write-Status "Prices come from Steam Market (median price)." 'DarkGray'
+    Write-Status "Inventory must be PUBLIC." 'Yellow'
+    Write-Status "If you still get 400 - try again later (Steam rate limit) or check profile privacy." 'DarkGray'
     Write-Status ""
 
     $games = @(
@@ -811,25 +865,38 @@ function Do-InventorySnapshot {
         try {
             $inv = Get-SteamInventory -SteamId $script:Settings.SteamId64 -AppId $g.Id
 
+            # Normalize legacy format
+            if ($inv.rgInventory -or $inv.rgDescriptions) {
+                $inv = Convert-LegacyInventory $inv
+            }
+
             if (-not $inv -or -not $inv.success) {
                 Write-Status "  No items or inventory is private for $($g.Name)" 'Yellow'
                 continue
             }
-            if (-not $inv.descriptions -or -not $inv.assets) {
+
+            $descriptions = @{}
+            if ($inv._descMap) {
+                $descriptions = $inv._descMap
+            } else {
+                foreach ($d in $inv.descriptions) {
+                    $key = "$($d.classid)_$($d.instanceid)"
+                    $descriptions[$key] = $d
+                }
+            }
+
+            $assets = $inv.assets
+            if (-not $assets -or $assets.Count -eq 0) {
                 Write-Status "  Empty inventory for $($g.Name)" 'Yellow'
                 continue
             }
 
-            $descriptions = @{}
-            foreach ($d in $inv.descriptions) {
-                $key = "$($d.classid)_$($d.instanceid)"
-                $descriptions[$key] = $d
-            }
-
             $counted = @{}
-            foreach ($a in $inv.assets) {
+            foreach ($a in $assets) {
                 $key = "$($a.classid)_$($a.instanceid)"
-                if ($counted.ContainsKey($key)) { $counted[$key]++ } else { $counted[$key] = 1 }
+                $amount = 1
+                if ($a.amount) { $amount = [int]$a.amount }
+                if ($counted.ContainsKey($key)) { $counted[$key] += $amount } else { $counted[$key] = $amount }
             }
 
             Write-Status "  Unique items: $($counted.Count). Fetching prices (slow)..." 'DarkGray'
@@ -839,10 +906,12 @@ function Do-InventorySnapshot {
                 Process-Hotkeys
 
                 $d = $descriptions[$key]
-                if (-not $d -or -not $d.marketable) { continue }
+                if (-not $d) { continue }
+                if ($d.marketable -eq 0 -or $d.marketable -eq $false) { continue }
 
                 $name = $d.market_hash_name
                 if ([string]::IsNullOrWhiteSpace($name)) { $name = $d.name }
+                if ([string]::IsNullOrWhiteSpace($name)) { continue }
 
                 $priceUser = $null
                 $priceUsd  = $null
@@ -876,17 +945,21 @@ function Do-InventorySnapshot {
 
                 if ($priceUser) {
                     $val = 0.0
-                    if ([double]::TryParse($priceUser, [ref]$val)) { $totalUser += $val * $qty }
+                    if ([double]::TryParse($priceUser, [System.Globalization.NumberStyles]::Any, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$val)) {
+                        $totalUser += $val * $qty
+                    }
                 }
                 if ($priceUsd) {
                     $val = 0.0
-                    if ([double]::TryParse($priceUsd, [ref]$val)) { $totalUsd += $val * $qty }
+                    if ([double]::TryParse($priceUsd, [System.Globalization.NumberStyles]::Any, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$val)) {
+                        $totalUsd += $val * $qty
+                    }
                 }
                 $itemCount += $qty
             }
         } catch {
             Write-Status "  Error loading $($g.Name): $($_.Exception.Message)" 'Red'
-            Write-Status "  Make sure your inventory is PUBLIC." 'Yellow'
+            Write-Status "  Tips: inventory must be public, try again in a few minutes, or check Steam status." 'Yellow'
         }
     }
 
@@ -975,7 +1048,7 @@ while ($true) {
 
     Clear-Host
     Write-Status "========================================================" 'Cyan'
-    Write-Status "     ASF Achievements + Play Manager v1.0" 'Cyan'
+    Write-Status "     ASF Achievements + Play Manager v1.1" 'Cyan'
     Write-Status "     github.com/HongHu6996/ASFSteamAchievementsUnlocker" 'DarkGray'
     Write-Status "========================================================" 'Cyan'
     Write-Status "Bots: $($script:BotList -join ', ')" 'DarkGray'
@@ -1093,7 +1166,7 @@ while ($true) {
                 Write-Status "Current API Key  : $keyPreview"
                 Write-Status ""
                 if ((Read-Host "Change BotNames? (Y/N)") -match '^[Yy]') {
-                    $script:Settings.BotNames = Read-Host "New BotNames"
+                    $script:Settings.BotNames = Read-Host "New BotNames (comma separated)"
                     $script:BotList = @($script:Settings.BotNames -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
                 }
                 if ((Read-Host "Change SteamId64? (Y/N)") -match '^[Yy]') {
