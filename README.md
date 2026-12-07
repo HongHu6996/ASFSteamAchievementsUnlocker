@@ -9,7 +9,7 @@ Originally made for personal use, later shared because it turned out to be usefu
 
 ## What this script can do
 
-- Remote control from the HTML page
+- Remote LAN control from the HTML page
 - Manage multiple ASF bots
 - Scan your Steam library for games with incomplete achievements 
 - Unlock achievements in games that are not 100% completed
