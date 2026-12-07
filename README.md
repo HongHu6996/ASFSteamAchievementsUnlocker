@@ -4,24 +4,26 @@ PowerShell script for **ArchiSteamFarm (ASF)** + **ASFAchievementManager** plugi
 
 Originally made for personal use, later shared because it turned out to be useful for others.
 
-![](https://i.imgur.com/zKMLcbr.png)
+![](https://i.imgur.com/dIixheV.png)
 ---
 
 ## What this script can do
 
-- Scan your Steam library for games with incomplete achievements (uses cache, subsequent scans are much faster)
-- Unlock achievements in games where they are not 100% completed
-- Unlock achievements in all games that have any achievements
+- Manage multiple ASF bots
+- Scan your Steam library for games with incomplete achievements 
+- Unlock achievements in games that are not 100% completed
+- Unlock achievements by AppID(s) — one game or many
+- Unlock achievements in all games that have
 - Farm playtime on selected games (you choose AppIDs and duration)
-- Farm playtime on your **entire library** in safe chunks (to reduce the chance of the bot disconnecting)
-- Take an **Inventory Snapshot** with Steam Market prices  
-  (price in your wallet currency + exact price in USD)
+- Farm playtime on your **ALL** library in safe chunks (lower chance of bot disconnects)
+- Take an **Inventory Snapshot** with real Steam Market prices in the currency you select  
+- Generate an **HTML stats report**
+- Optional **LAN stats server** (toggle in menu; default off; port configurable, default `6996`) so devices on the same network can open the report in a browser
 - Blacklist — permanently skip certain AppIDs
 - Server-side problem list — games where `aset` failed multiple times
-- Pause / Resume / Stop during long operations (`P` / `R` / `S`)
-- Overall ETA + elapsed time for the current task
+- Pause / Resume / Stop during long operations (`P` / `R` / `S`) — pause actually stops the game in Steam
 - Auto-resume ASF bot if it goes offline/disabled
-- Saves your settings (Bot names, SteamID64, API key) in a local config file
+- Saves settings (bot names, SteamID64, API key, options) in a local config file
 
 ### Important limitations
 
@@ -33,6 +35,8 @@ Originally made for personal use, later shared because it turned out to be usefu
   - certain unavailable apps  
   This is a limitation of the plugin / Steam, not of the script.
 - The script does **not** need the Steam client to be running to read your library (it uses the Steam Web API).
+- Inventory pricing is intentionally slow on large inventories (one market request per unique item, with delays) to reduce Steam rate limits / temporary blocks.
+- The LAN stats server only works while the script is running and only if you enable it in the menu.
 
 ---
 
@@ -54,7 +58,7 @@ If you have ideas for **new features** that:
 - do **not** require cookies / browser login
 - do **not** need paid third-party APIs  
 
-…please open an **Issue**. Thank you!
+- please open an **Issue**. Thank you!
 
 ---
 
