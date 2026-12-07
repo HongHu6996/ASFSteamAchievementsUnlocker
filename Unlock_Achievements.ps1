@@ -968,7 +968,11 @@ function Get-ElapsedAndEta {
 }
 
 function Show-HotkeyHelp {
-    Write-Host 'Hotkeys: [P] Pause (stops game)   [R] Resume   [S] Stop' -ForegroundColor Red
+    if ([string]$script:OperationMode -eq 'scan') {
+        Write-Host 'Hotkeys: [P] Pause   [R] Resume   [S] Stop' -ForegroundColor Red
+    } else {
+        Write-Host 'Hotkeys: [P] Pause (stops game)   [R] Resume   [S] Stop' -ForegroundColor Red
+    }
 }
 
 function Show-EtaLine {
@@ -1008,7 +1012,7 @@ function Maybe-RefreshHtmlReport {
         }
         $script:LastHtmlRefresh = $now
         Save-StatusJson
-        $null = Generate-HtmlReport
+        $null = Generate-HtmlReport -Quiet
     } catch {}
 }
 
@@ -1056,7 +1060,7 @@ function Save-StatusJson {
         $detail = [string]$script:ActivityDetail
         $mode = [string]$script:OperationMode
         $text = $state
-        if ($state -eq 'Idle' -or [string]::IsNullOrWhiteSpace($mode)) {
+        if ($state -eq 'Idle' -and [string]::IsNullOrWhiteSpace($detail)) {
             $text = 'Idle - no active task'
         } else {
             $text = $state
@@ -1109,6 +1113,16 @@ function Get-RemoteCmdDir {
         try { New-Item -ItemType Directory -Path $dir -Force | Out-Null } catch {}
     }
     return $dir
+}
+
+function Clear-RemoteCmdDir {
+    # Drop stale commands from previous runs so an old Farm cannot fire instead of Scan
+    try {
+        $dir = Get-RemoteCmdDir
+        Get-ChildItem -LiteralPath $dir -File -ErrorAction SilentlyContinue | ForEach-Object {
+            try { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue } catch {}
+        }
+    } catch {}
 }
 
 function Write-RemoteCmdResult([string]$CmdPath, [string]$Status, [string]$Message) {
@@ -1236,7 +1250,7 @@ function Process-RemoteCommands {
         if ($action -eq 'refresh') {
             try {
                 Save-StatusJson
-                $null = Generate-HtmlReport
+                $null = Generate-HtmlReport -Quiet
                 Write-RemoteCmdResult $f.FullName 'ok' 'Report refreshed'
             } catch {
                 Write-RemoteCmdResult $f.FullName 'error' $_.Exception.Message
@@ -1267,12 +1281,22 @@ function Process-RemoteCommands {
         }
 
         # Start tasks only when idle (no active OperationMode) and allowed
+        $startActions = @('scan','unlock_incomplete','unlock_all','farm_library','unlock_appids','farm_appids')
+        if ($action -notin $startActions) {
+            Write-RemoteCmdResult $f.FullName 'error' ('Unknown action: {0}' -f $action)
+            continue
+        }
         if (-not $AllowStartTasks) {
             Write-RemoteCmdResult $f.FullName 'busy' 'Script is busy. Use Pause/Resume/Stop or wait for idle.'
             continue
         }
         if (-not [string]::IsNullOrWhiteSpace([string]$script:OperationMode)) {
             Write-RemoteCmdResult $f.FullName 'busy' ('Busy: {0}' -f $script:OperationMode)
+            continue
+        }
+        # Only ONE queued start-task at a time (prevents scan+farm race overwriting each other)
+        if (-not [string]::IsNullOrWhiteSpace([string]$script:RemoteMenuChoice)) {
+            Write-RemoteCmdResult $f.FullName 'busy' ('Already queued menu {0}. Wait until it starts.' -f $script:RemoteMenuChoice)
             continue
         }
 
@@ -1283,6 +1307,8 @@ function Process-RemoteCommands {
                 $script:RemoteMenuChoice = '1'
                 $script:RemoteAutoConfirm = $true
                 $script:RemoteSkipPause = $true
+                Set-ActivityStatus -State 'Queued' -Detail 'Scan library (waiting for main menu)'
+                Write-Host '>>> REMOTE queued: Scan library (menu 1)' -ForegroundColor Cyan
                 Write-RemoteCmdResult $f.FullName 'ok' 'Queued: Scan library'
             }
             'unlock_incomplete' {
@@ -1291,6 +1317,8 @@ function Process-RemoteCommands {
                 $script:RemoteMenuChoice = '2'
                 $script:RemoteAutoConfirm = $true
                 $script:RemoteSkipPause = $true
+                Set-ActivityStatus -State 'Queued' -Detail 'Unlock incomplete'
+                Write-Host '>>> REMOTE queued: Unlock incomplete (menu 2)' -ForegroundColor Cyan
                 Write-RemoteCmdResult $f.FullName 'ok' 'Queued: Unlock incomplete'
             }
             'unlock_all' {
@@ -1299,19 +1327,23 @@ function Process-RemoteCommands {
                 $script:RemoteMenuChoice = '4'
                 $script:RemoteAutoConfirm = $true
                 $script:RemoteSkipPause = $true
+                Set-ActivityStatus -State 'Queued' -Detail 'Unlock ALL'
+                Write-Host '>>> REMOTE queued: Unlock ALL (menu 4)' -ForegroundColor Cyan
                 Write-RemoteCmdResult $f.FullName 'ok' 'Queued: Unlock all'
             }
             'farm_library' {
-                # Time field is ONLY for farm. Empty/invalid -> config default. Never affects achievements.
                 $script:RemoteFarmSeconds = Get-SafeRemoteSeconds $arg
                 $script:RemoteMenuArgs = $null
                 $script:RemoteMenuChoice = '6'
                 $script:RemoteAutoConfirm = $true
                 $script:RemoteSkipPause = $true
-                Write-RemoteCmdResult $f.FullName 'ok' ('Queued: Farm ALL library' + $(if ($null -ne $script:RemoteFarmSeconds) { ' ({0}s/chunk)' -f $script:RemoteFarmSeconds } else { ' (default duration)' }))
+                $det = 'Farm ALL library'
+                if ($null -ne $script:RemoteFarmSeconds) { $det = 'Farm ALL library ({0}s/chunk)' -f $script:RemoteFarmSeconds }
+                Set-ActivityStatus -State 'Queued' -Detail $det
+                Write-Host ('>>> REMOTE queued: {0} (menu 6)' -f $det) -ForegroundColor Cyan
+                Write-RemoteCmdResult $f.FullName 'ok' ('Queued: {0}' -f $det)
             }
             'unlock_appids' {
-                # Achievements: ignore farm seconds entirely. Only pure AppIDs.
                 $ids = Get-SafeRemoteAppIdList $arg
                 if ($ids.Count -eq 0) {
                     Write-RemoteCmdResult $f.FullName 'error' 'No valid AppIDs (digits only, comma-separated)'
@@ -1322,10 +1354,11 @@ function Process-RemoteCommands {
                 $script:RemoteMenuChoice = '3'
                 $script:RemoteAutoConfirm = $true
                 $script:RemoteSkipPause = $true
+                Set-ActivityStatus -State 'Queued' -Detail ('Unlock AppIDs: {0}' -f ($ids -join ','))
+                Write-Host ('>>> REMOTE queued: Unlock AppIDs (menu 3): {0}' -f ($ids -join ',')) -ForegroundColor Cyan
                 Write-RemoteCmdResult $f.FullName 'ok' ('Queued: Unlock AppIDs {0}' -f ($ids -join ','))
             }
             'farm_appids' {
-                # arg: "730,570" or "730,570|3600". Junk seconds ignored -> default duration.
                 $script:RemoteFarmSeconds = $null
                 $appPart = [string]$arg
                 if ($arg -match '^(.*)\|([^|]+)$') {
@@ -1341,12 +1374,16 @@ function Process-RemoteCommands {
                 $script:RemoteMenuChoice = '5'
                 $script:RemoteAutoConfirm = $true
                 $script:RemoteSkipPause = $true
+                Set-ActivityStatus -State 'Queued' -Detail ('Farm AppIDs: {0}' -f ($ids -join ','))
+                Write-Host ('>>> REMOTE queued: Farm AppIDs (menu 5): {0}' -f ($ids -join ',')) -ForegroundColor Cyan
                 Write-RemoteCmdResult $f.FullName 'ok' ('Queued: Farm AppIDs {0}' -f ($ids -join ','))
             }
             default {
                 Write-RemoteCmdResult $f.FullName 'error' ('Unknown action: {0}' -f $action)
             }
         }
+        # Do not process more start-tasks in this pass
+        break
     }
 }
 
@@ -1507,7 +1544,7 @@ function Scan-LibraryForBot($bot) {
     Save-IdList $incPath $list
     Write-Status ('Scan finished for {0}:' -f $bot.Name) 'Cyan'
     Write-Status ('  100%: {0} | Incomplete: {1} | NoAch: {2} | Skipped: {3}' -f $stats.Full, $stats.Incomplete, $stats.NoAch, $stats.Skipped)
-    $null = Generate-HtmlReport
+    $null = Generate-HtmlReport -Quiet
     return $list
 }
 
@@ -1628,7 +1665,7 @@ function Do-UnlockForBot {
             $script:CsvWriter = $null
         }
         Save-Cache
-        $null = Generate-HtmlReport
+        $null = Generate-HtmlReport -Quiet
         $script:OperationMode = ''
         $script:FarmEndTime = $null
         $script:TotalEstimateSeconds = 0
@@ -2538,7 +2575,13 @@ function Start-StatsHttpServer {
                         $isApi = ($pathOnly -match '(?i)/api/command')
                         $isApiResult = ($pathOnly -match '(?i)/api/result')
 
-                        if ($isApi -and ($method -eq 'POST' -or $method -eq 'GET')) {
+                        if ($isApi -and $method -eq 'GET') {
+                            $contentType = 'application/json; charset=utf-8'
+                            $status = '405 Method Not Allowed'
+                            $bodyBytes = [System.Text.Encoding]::UTF8.GetBytes('{"ok":false,"error":"Use POST for commands"}')
+                        }
+                        elseif ($isApi -and $method -eq 'POST') {
+
                             $contentType = 'application/json; charset=utf-8'
                             $action = ''
                             $arg = ''
@@ -2702,17 +2745,16 @@ function Show-StatsHttpMenu {
         if ($c -eq '1') {
             $script:Settings.StatsHttpEnabled = $true
             Save-Config
-            Write-Status 'LAN stats server: ENABLED.' 'Green'
-            Write-Status 'IMPORTANT: fully close this script and start it again so the server binds cleanly.' 'Yellow'
-            Write-Status 'After restart: open menu H once, then open a URL below in the browser.' 'Yellow'
+            Write-Status 'LAN stats server: ENABLED (saved in config).' 'Green'
             $ok = Start-StatsHttpServer
             if ($ok) {
-                Write-Status 'Server is listening in this session:' 'Green'
+                Write-Status 'Server is listening:' 'Green'
                 foreach ($u in (Get-StatsHttpUrls)) {
                     Write-Status ('  {0}' -f $u) 'Cyan'
                 }
+                Write-Status '  (same Wi-Fi/LAN devices can open the non-localhost URL while this script runs)' 'DarkGray'
             } else {
-                Write-Status 'Server did not start now. Restart the script, then press H.' 'Yellow'
+                Write-Status 'Could not bind the port now. Try menu H, or change port (option 3).' 'Yellow'
             }
             continue
         }
@@ -2757,13 +2799,9 @@ function Show-StatsHttpMenu {
                 Write-Status 'LAN is enabled - starting server on the new port...' 'Cyan'
                 $ok = Start-StatsHttpServer
                 if ($ok) {
-                    Write-Status 'Server is listening:' 'Green'
-                    foreach ($u in (Get-StatsHttpUrls)) {
-                        Write-Status ('  {0}' -f $u) 'Cyan'
-                    }
+                    Write-Status ('Server listening on port {0}.' -f $newPort) 'Green'
                 } else {
-                    Write-Status 'Could not bind the new port in this session.' 'Yellow'
-                    Write-Status 'Fully restart the script, then open menu H (or K -> Enable).' 'Yellow'
+                    Write-Status 'Could not bind the new port. Try menu K -> Enable again.' 'Yellow'
                 }
             } else {
                 Write-Status 'LAN is currently OFF. Enable it (option 1) when you need the server.' 'DarkGray'
@@ -2775,14 +2813,21 @@ function Show-StatsHttpMenu {
 }
 
 function Generate-HtmlReport {
+    param([switch]$Quiet)
     # Builds asf_manager_stats.html from cache, fail counts, logs, incomplete lists
+    # -Quiet: no console URL spam (used by background refresh during long tasks)
     $path = Get-Path 'HtmlReportFile'
     $now = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
     $httpEnabled = Test-StatsHttpEnabled
-    if ($httpEnabled) {
+    # Do not start LAN server or print URLs from report generation.
+    # URLs are shown only when user enables LAN in menu K.
+    $httpUrls = @()
+    if ($httpEnabled -and -not $Quiet) {
+        # Keep server alive if already configured; never dump URL list here
         $null = Start-StatsHttpServer
         $httpUrls = @(Get-StatsHttpUrls)
-    } else {
+    } elseif ($httpEnabled -and $Quiet) {
+        # Background refresh: rewrite HTML file only (LAN job already serves the path)
         $httpUrls = @()
     }
     $primaryLan = ($httpUrls | Where-Object { $_ -notmatch '127\.0\.0\.1' } | Select-Object -First 1)
@@ -3026,18 +3071,34 @@ function Generate-HtmlReport {
   .spoiler summary { cursor:pointer; user-select:none; }
   .spoiler table { margin-top:10px; }
   footer { padding:16px 28px 32px; color:var(--muted); font-size:12px; }
-  .ctrl { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px 16px; margin:18px 0 8px; }
+  .ctrl { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px 18px; margin:18px 0 8px; }
   .ctrl h2 { margin:0 0 8px; border:none; padding:0; font-size:16px; }
-  .ctrl .row { display:flex; flex-wrap:wrap; gap:8px; margin:8px 0; align-items:center; }
-  .ctrl button, .ctrl select, .ctrl input {
+  .ctrl-section { margin-top:14px; padding-top:12px; border-top:1px solid var(--line); }
+  .ctrl-section:first-of-type { border-top:none; padding-top:0; }
+  .ctrl-title { font-size:13px; font-weight:600; color:#c5d0e0; margin-bottom:8px; }
+  .ctrl .row { display:flex; flex-wrap:wrap; gap:8px; margin:6px 0; align-items:center; }
+  .ctrl .field { margin:8px 0; max-width:520px; }
+  .ctrl .field label { display:block; font-size:12px; color:var(--muted); margin-bottom:4px; }
+  .ctrl .hint { font-size:11px; color:var(--muted); margin-top:4px; }
+  .ctrl-input {
+    width:100%; max-width:520px; box-sizing:border-box;
+    background:#121a24; color:var(--text); border:1px solid var(--line);
+    border-radius:8px; padding:9px 12px; font-size:13px;
+  }
+  select.ctrl-input { width:auto; min-width:180px; max-width:280px; cursor:pointer; }
+  .ctrl button {
     background:#121a24; color:var(--text); border:1px solid var(--line);
     border-radius:8px; padding:8px 12px; font-size:13px; cursor:pointer;
   }
   .ctrl button:hover { border-color:#3d8bfd; }
   .ctrl button.danger { border-color:var(--bad); color:#ffb4b4; }
   .ctrl button.ok { border-color:var(--ok); color:#b6f5d0; }
-  .ctrl .note { color:var(--muted); font-size:12px; line-height:1.45; }
-  #cmdOut { margin-top:8px; font-size:12px; color:var(--muted); min-height:1.2em; }
+  .ctrl .note { color:var(--muted); font-size:12px; line-height:1.45; margin:4px 0; }
+  .cmd-out {
+    margin-top:12px; padding:10px 12px; border-radius:8px;
+    background:#121a24; border:1px solid var(--line);
+    font-size:12px; color:#b8c4d6; min-height:1.2em;
+  }
 </style>
 </head>
 <body>
@@ -3071,119 +3132,172 @@ $(if ($httpEnabled -and $primaryLan -ne '#') { "      <a class=`"gh gh-lan`" hre
     tag.className = 'tag';
     if (botEl && bot) botEl.textContent = bot;
   }
-  function poll() {
-    // Works over LAN HTTP; for file:// falls back to snapshot text already in the page
+  window.pollActivity = function() {
     fetch('status.json?ts=' + Date.now(), { cache: 'no-store' })
       .then(function(r){ return r.ok ? r.json() : null; })
       .then(function(j){
         if (!j) return;
         var text = j.text || j.state || 'Idle - no active task';
-        var idle = !j.state || j.state === 'Idle' || !j.mode;
+        var idle = !j.state || j.state === 'Idle' || (!j.mode && j.state === 'Idle');
+        if (j.state && j.state !== 'Idle') idle = false;
         apply(text, idle, j.bot || '');
       })
-      .catch(function(){ /* offline file mode: keep generated snapshot */ });
-  }
-  poll();
-  setInterval(poll, 3000);
+      .catch(function(){});
+  };
+  window.pollActivity();
+  setInterval(window.pollActivity, 2000);
 })();
 </script>
 <main>
   <div class="ctrl" id="remotePanel">
     <h2>Remote control</h2>
-    <p class="note">Works only while the script is running and LAN stats server is ON (same network). Anyone on your LAN who opens this page can send commands. Use only on trusted networks.</p>
-    <p class="note">Farm seconds field is used only for Farm buttons. Unlock / Scan ignore it. Invalid text is rejected; empty = default duration from script settings.</p>
-    <div class="row">
-      <button type="button" class="danger" onclick="sendCmd('pause')">Pause</button>
-      <button type="button" class="ok" onclick="sendCmd('resume')">Resume</button>
-      <button type="button" class="danger" onclick="sendCmd('stop')">Stop</button>
-      <button type="button" onclick="sendCmd('refresh')">Refresh report</button>
+    <p class="note">Requires LAN stats server ON and this page opened via http://IP:port (not as a file). Trusted networks only.</p>
+
+    <div class="ctrl-section">
+      <div class="ctrl-title">During any task</div>
+      <div class="row">
+        <button type="button" class="danger" data-cmd="pause">Pause</button>
+        <button type="button" class="ok" data-cmd="resume">Resume</button>
+        <button type="button" class="danger" data-cmd="stop">Stop</button>
+        <button type="button" data-cmd="refresh">Refresh report</button>
+      </div>
     </div>
-    <div class="row">
-      <label class="note">Active bot</label>
-      <select id="botSelect">$botOptionsHtml</select>
-      <button type="button" onclick="setBot()">Set active bot</button>
+
+    <div class="ctrl-section">
+      <div class="ctrl-title">Active bot</div>
+      <div class="row">
+        <select id="botSelect" class="ctrl-input">$botOptionsHtml</select>
+        <button type="button" id="btnSetBot">Set active bot</button>
+      </div>
     </div>
-    <div class="row">
-      <button type="button" onclick="sendCmd('scan')">Scan library</button>
-      <button type="button" onclick="sendCmd('unlock_incomplete')">Unlock incomplete</button>
-      <button type="button" onclick="sendCmd('unlock_all')">Unlock ALL</button>
+
+    <div class="ctrl-section">
+      <div class="ctrl-title">Library and achievements (idle only)</div>
+      <div class="row">
+        <button type="button" data-cmd="scan">Scan library</button>
+        <button type="button" data-cmd="unlock_incomplete">Unlock incomplete</button>
+        <button type="button" data-cmd="unlock_all">Unlock ALL</button>
+      </div>
+      <div class="field">
+        <label for="appIds">AppIDs (comma-separated)</label>
+        <input id="appIds" class="ctrl-input" type="text" placeholder="730, 570, 440" autocomplete="off" spellcheck="false"/>
+      </div>
+      <div class="row">
+        <button type="button" data-cmd="unlock_appids">Unlock these AppIDs</button>
+      </div>
     </div>
-    <div class="row">
-      <span class="note">Farm sec:</span>
-      <input id="farmSeconds" type="text" placeholder="e.g. 300" title="Only for Farm. Empty = default duration from script settings." style="width:110px"/>
-      <button type="button" onclick="sendCmd('farm_library', document.getElementById('farmSeconds').value)">Farm ALL library</button>
+
+    <div class="ctrl-section">
+      <div class="ctrl-title">Playtime farm (idle only)</div>
+      <div class="field">
+        <label for="farmSeconds">Duration (seconds per session/chunk)</label>
+        <input id="farmSeconds" class="ctrl-input" type="text" inputmode="numeric" placeholder="300" autocomplete="off" spellcheck="false"/>
+        <div class="hint">Empty = default from script settings. Used only by Farm buttons below.</div>
+      </div>
+      <div class="row">
+        <button type="button" data-cmd="farm_library">Farm ALL library</button>
+        <button type="button" data-cmd="farm_appids">Farm AppIDs above</button>
+      </div>
     </div>
-    <div class="row">
-      <input id="appIds" type="text" placeholder="AppIDs: 730,570,440" style="min-width:220px;flex:1"/>
-      <button type="button" onclick="sendCmd('unlock_appids', document.getElementById('appIds').value)">Unlock AppIDs</button>
-      <button type="button" onclick="farmAppIds()">Farm AppIDs</button>
-    </div>
-    <div id="cmdOut"></div>
+
+    <div id="cmdOut" class="cmd-out">Ready.</div>
   </div>
   <script>
-  function sendCmd(action, arg) {
+  (function(){
     var out = document.getElementById('cmdOut');
-    var allowed = {
-      pause:1, resume:1, stop:1, refresh:1, set_bot:1,
-      scan:1, unlock_incomplete:1, unlock_all:1, farm_library:1,
-      unlock_appids:1, farm_appids:1
-    };
-    if (!allowed[action]) { out.textContent = 'Blocked: unknown action'; return; }
-    arg = (arg == null ? '' : String(arg)).slice(0, 2000);
-    // Client-side filter: keep only safe characters
-    arg = arg.replace(/[^0-9A-Za-z.,;|_ -]/g, '');
-    if (action === 'farm_library' && arg && !/^\d{1,7}$/.test(arg.trim())) {
-      out.textContent = 'Farm seconds must be a number (or leave empty for default).';
-      return;
-    }
-    if ((action === 'unlock_appids' || action === 'farm_appids') && arg) {
-      // farm_appids may be "ids|seconds"
-      var parts = arg.split('|');
-      var ids = parts[0] || '';
-      if (!/[0-9]/.test(ids)) {
-        out.textContent = 'Enter at least one numeric AppID.';
-        return;
+    function setOut(msg) { if (out) out.textContent = msg; }
+
+    function sendCmd(action, arg) {
+      var allowed = {
+        pause:1, resume:1, stop:1, refresh:1, set_bot:1,
+        scan:1, unlock_incomplete:1, unlock_all:1, farm_library:1,
+        unlock_appids:1, farm_appids:1
+      };
+      if (!allowed[action]) { setOut('Blocked: unknown action'); return; }
+
+      arg = (arg == null ? '' : String(arg)).slice(0, 2000);
+      arg = arg.replace(/[^0-9A-Za-z.,;|_ -]/g, '');
+
+      // Per-action validation (wrong fields never leak into other commands)
+      if (action === 'farm_library') {
+        arg = (document.getElementById('farmSeconds').value || '').trim();
+        arg = arg.replace(/[^0-9]/g, '');
+        if (arg && !/^\d{1,7}$/.test(arg)) {
+          setOut('Farm duration must be a number, or leave empty.');
+          return;
+        }
       }
-    }
-    out.textContent = 'Sending ' + action + '...';
-    var url = 'api/command?action=' + encodeURIComponent(action);
-    if (arg) url += '&arg=' + encodeURIComponent(arg);
-    fetch(url, { method: 'POST', cache: 'no-store' })
-      .then(function(r){ return r.json(); })
-      .then(function(j){
-        if (!j || !j.ok) { out.textContent = 'Error: ' + (j && j.error ? j.error : 'failed'); return; }
-        out.textContent = 'Queued: ' + j.action + ' (id ' + j.id + '). Script must be in main menu for start-tasks; Pause/Resume/Stop work during tasks.';
-        // poll result a few times
+      if (action === 'unlock_appids') {
+        arg = (document.getElementById('appIds').value || '').trim();
+        if (!/\d/.test(arg)) { setOut('Enter at least one numeric AppID.'); return; }
+      }
+      if (action === 'farm_appids') {
+        var ids = (document.getElementById('appIds').value || '').trim();
+        var sec = (document.getElementById('farmSeconds').value || '').trim().replace(/[^0-9]/g, '');
+        if (!/\d/.test(ids)) { setOut('Enter at least one numeric AppID.'); return; }
+        arg = ids.replace(/[^0-9,\s;]/g, '');
+        if (sec && /^\d{1,7}$/.test(sec)) arg = arg + '|' + sec;
+      }
+      if (action === 'scan' || action === 'unlock_incomplete' || action === 'unlock_all' ||
+          action === 'pause' || action === 'resume' || action === 'stop' || action === 'refresh') {
+        arg = '';
+      }
+      if (action === 'set_bot') {
+        arg = (document.getElementById('botSelect').value || '').trim();
+        if (!arg) { setOut('Select a bot first.'); return; }
+      }
+
+      setOut('Sending: ' + action + (arg ? (' (' + arg + ')') : '') + ' ...');
+
+      fetch('api/command', {
+        method: 'POST',
+        cache: 'no-store',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: action, arg: arg || '' })
+      })
+      .then(function(r){ return r.json().then(function(j){ return { okHttp: r.ok, j: j }; }); })
+      .then(function(x){
+        var j = x.j;
+        if (!j || !j.ok) {
+          setOut('Error: ' + (j && j.error ? j.error : 'request failed'));
+          return;
+        }
+        setOut('OK: queued "' + j.action + '". Idle menu required for start tasks; Pause/Resume/Stop work anytime.');
+        try { if (window.pollActivity) window.pollActivity(); } catch(e) {}
         var n = 0;
-        var t = setInterval(function(){
+        var timer = setInterval(function(){
           n++;
           fetch('api/result?id=' + encodeURIComponent(j.id), { cache: 'no-store' })
             .then(function(r){ return r.json(); })
             .then(function(res){
               if (res && res.status && res.status !== 'pending') {
-                out.textContent = res.status.toUpperCase() + ': ' + (res.message || '');
-                clearInterval(t);
+                setOut((res.status + '').toUpperCase() + ': ' + (res.message || ''));
+                clearInterval(timer);
+                try { if (window.pollActivity) window.pollActivity(); } catch(e) {}
               }
             }).catch(function(){});
-          if (n > 20) clearInterval(t);
-        }, 500);
+          if (n > 30) clearInterval(timer);
+        }, 400);
       })
-      .catch(function(e){
-        out.textContent = 'Remote control needs LAN server (open this page via http://IP:port, not as a local file).';
+      .catch(function(){
+        setOut('Remote control needs LAN HTTP (open http://IP:port — not a local file).');
       });
-  }
-  function setBot() {
-    var v = document.getElementById('botSelect').value;
-    sendCmd('set_bot', v);
-  }
-  function farmAppIds() {
-    var ids = (document.getElementById('appIds').value || '').trim();
-    var sec = (document.getElementById('farmSeconds').value || '').trim();
-    if (!ids) { document.getElementById('cmdOut').textContent = 'Enter AppIDs first.'; return; }
-    var arg = ids;
-    if (sec && /^\d+$/.test(sec)) { arg = ids + '|' + sec; }
-    sendCmd('farm_appids', arg);
-  }
+    }
+
+    // Bind buttons by data-cmd (no inline handlers — avoids wrong-arg mistakes)
+    document.querySelectorAll('#remotePanel [data-cmd]').forEach(function(btn){
+      btn.addEventListener('click', function(ev){
+        ev.preventDefault();
+        ev.stopPropagation();
+        sendCmd(btn.getAttribute('data-cmd'));
+      });
+    });
+    var btnBot = document.getElementById('btnSetBot');
+    if (btnBot) btnBot.addEventListener('click', function(ev){
+      ev.preventDefault();
+      sendCmd('set_bot');
+    });
+  })();
   </script>
 
   <h2>Bots overview</h2>
@@ -3229,14 +3343,8 @@ $(if ($httpEnabled -and $primaryLan -ne '#') { "      <a class=`"gh gh-lan`" hre
 
         try {
         [System.IO.File]::WriteAllText($path, $html, (New-Object System.Text.UTF8Encoding $false))
-        Write-Status ('HTML stats saved: {0}' -f $path) 'Green'
-        if ($httpEnabled -and $httpUrls.Count -gt 0) {
-            foreach ($u in $httpUrls) {
-                Write-Status ('  Stats URL: {0}' -f $u) 'Cyan'
-            }
-            Write-Status '  (same Wi-Fi/LAN devices can open the non-localhost URL while this script runs)' 'DarkGray'
-        } else {
-            Write-Status '  LAN HTTP server is OFF. Enable it with menu T if needed.' 'DarkGray'
+        if (-not $Quiet) {
+            Write-Status ('HTML stats saved: {0}' -f $path) 'Green'
         }
         return $path
     } catch {
@@ -3298,14 +3406,15 @@ Load-Config
 Ensure-BotsConfigured
 Load-Cache
 Load-FailCounts
+Clear-RemoteCmdDir
 Set-ActivityStatus -State 'Idle' -Detail ''
 if (Test-StatsHttpEnabled) {
-    Write-Status ('LAN stats server setting is ON - starting port {0}...' -f (Get-ConfiguredHttpPort)) 'DarkYellow'
+    Write-Status ('LAN stats server is ON - starting port {0}...' -f (Get-ConfiguredHttpPort)) 'DarkYellow'
     $null = Start-StatsHttpServer
     if (Test-StatsHttpServerRunning) {
-        foreach ($u in (Get-StatsHttpUrls)) { Write-Status ('  {0}' -f $u) 'Cyan' }
+        Write-Status ('  Listening on port {0}.' -f (Get-ConfiguredHttpPort)) 'DarkGray'
     } else {
-        Write-Status ('  Could not bind {0} yet. Use menu H after report, or menu K to retry.' -f (Get-ConfiguredHttpPort)) 'Yellow'
+        Write-Status ('  Could not bind port {0}. Use menu K to retry or change port.' -f (Get-ConfiguredHttpPort)) 'Yellow'
     }
 }
 
@@ -3359,7 +3468,10 @@ while ($true) {
     if ($script:RemoteMenuChoice) {
         $choice = [string]$script:RemoteMenuChoice
         $script:RemoteMenuChoice = $null
-        Write-Status ('Remote command -> menu {0}' -f $choice) 'Cyan'
+        $names = @{ '1'='Scan library'; '2'='Unlock incomplete'; '3'='Unlock by AppIDs'; '4'='Unlock ALL'; '5'='Farm AppIDs'; '6'='Farm ALL library' }
+        $nm = $names[$choice]
+        if (-not $nm) { $nm = 'unknown' }
+        Write-Status ('Remote command -> menu {0} ({1})' -f $choice, $nm) 'Cyan'
     } else {
         # Non-blocking-ish wait: poll remote every 0.4s while waiting for keyboard line
         Write-Host 'Select function: ' -NoNewline
@@ -3370,7 +3482,10 @@ while ($true) {
                 $choice = [string]$script:RemoteMenuChoice
                 $script:RemoteMenuChoice = $null
                 Write-Host ''
-                Write-Status ('Remote command -> menu {0}' -f $choice) 'Cyan'
+                $names = @{ '1'='Scan library'; '2'='Unlock incomplete'; '3'='Unlock by AppIDs'; '4'='Unlock ALL'; '5'='Farm AppIDs'; '6'='Farm ALL library' }
+                $nm = $names[$choice]
+                if (-not $nm) { $nm = 'unknown' }
+                Write-Status ('Remote command -> menu {0} ({1})' -f $choice, $nm) 'Cyan'
                 break
             }
             while ([Console]::KeyAvailable) {
@@ -3652,9 +3767,6 @@ while ($true) {
                 $p = Generate-HtmlReport
                 if ($p) {
                     Write-Status ('Local file: {0}' -f $p) 'Cyan'
-                    if (Test-StatsHttpEnabled) {
-                        Write-Status ('LAN server listens on port {0} while the script is running.' -f (Get-ConfiguredHttpPort)) 'DarkGray'
-                    }
                 }
                 Pause-AfterAction
             }
@@ -3662,9 +3774,6 @@ while ($true) {
                 $p = Generate-HtmlReport
                 if ($p) {
                     Write-Status ('Local file: {0}' -f $p) 'Cyan'
-                    if (Test-StatsHttpEnabled) {
-                        Write-Status ('LAN server listens on port {0} while the script is running.' -f (Get-ConfiguredHttpPort)) 'DarkGray'
-                    }
                 }
                 Pause-AfterAction
             }
