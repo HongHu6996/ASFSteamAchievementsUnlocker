@@ -1,7 +1,7 @@
 #Requires -Version 5
 # ASF Steam Achievements + Play Manager
 # GitHub: https://github.com/HongHu6996/ASFSteamAchievementsUnlocker
-# Save this file as UTF-8
+# Save as UTF-8 (Notepad++ -> Encoding -> UTF-8)
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -10,70 +10,72 @@ try {
     [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
 } catch {}
 
-# ===================== DEFAULT SETTINGS =====================
 $DefaultSettings = @{
-    BotNames               = ''                    # Example: MyBot   or  Bot1,Bot2,Bot3
-    ASFBaseUrl             = 'http://localhost:1242/Api'
-    IpcPassword            = ''
-    SteamApiKey            = ''
-    SteamId64              = ''
-
-    # Delays
-    MinDelaySeconds        = 2.8
-    MaxDelaySeconds        = 4.2
-    AfterPlayDelaySeconds  = 16
-    MaxConcurrentPlay      = 6
-    LibraryFarmBatchSize   = 6
-    LibraryFarmChunkPause  = 90
-
-    DefaultPlaySeconds     = 8
-    MinSafePlaySeconds     = 5
-
-    AutoResumeBot          = $true
-    OfflineWaitSeconds     = 60
+    ASFBaseUrl               = 'http://localhost:1242/Api'
+    IpcPassword              = ''
+    MinDelaySeconds          = 3.5
+    MaxDelaySeconds          = 5.5
+    AfterPlayDelaySeconds    = 18
+    MaxConcurrentPlay        = 6
+    LibraryFarmBatchSize     = 5
+    LibraryFarmChunkPause    = 120
+    DefaultPlaySeconds       = 8
+    MinSafePlaySeconds       = 5
+    AutoResumeBot            = $true
+    OfflineWaitSeconds       = 60
     FailuresBeforeServerSide = 3
-
-    SteamApiDelaySeconds   = 1.3
-    MarketDelaySeconds     = 3.5
-
-    # Files
-    ConfigFile             = 'asf_manager_config.json'
-    CacheFile              = 'achievement_cache.json'
-    ProgressFile           = 'progress.json'
-    BlacklistFile          = 'blacklist.txt'
-    ServerSideFile         = 'server_side.txt'
-    IncompleteListFile     = 'incomplete_games.txt'
-    LogFile                = 'unlock_log.csv'
-    FailCountFile          = 'fail_counts.json'
-    StatusHtmlFile         = 'status.html'
-    InventorySnapshotDir   = 'inventory_snapshots'
+    SteamApiDelaySeconds     = 2.2
+    MarketDelaySeconds       = 10
+    CacheFreshHoursComplete  = 168
+    CacheFreshHoursIncomplete = 48
+    ScanCacheSaveEvery       = 40
+    AsfCommandDelayMs        = 400
+    ConfigFile               = 'asf_manager_config.json'
+    CacheFile                = 'achievement_cache.json'
+    BlacklistFile            = 'blacklist.txt'
+    ServerSideFile           = 'server_side.txt'
+    LogFile                  = 'unlock_log.csv'
+    FailCountFile            = 'fail_counts.json'
+    InventorySnapshotDir     = 'inventory_snapshots'
+    HtmlReportFile           = 'asf_manager_stats.html'
+    StatsHttpPort            = 6996
+    StatsHttpEnabled         = $false
 }
-# ===========================================================
 
-$scriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
+$scriptDir  = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
 $ConfigPath = Join-Path $scriptDir $DefaultSettings.ConfigFile
 
-$script:Settings          = $null
-$script:BotList           = @()
-$script:Paused            = $false
-$script:StopRequested     = $false
-$script:CurrentlyPlaying  = @()
-$script:SessionSuccess    = 0
-$script:SessionFailed     = 0
-$script:SessionUnlocks    = 0
-$script:TotalTargets      = 0
-$script:CurrentIndex      = 0
-$script:ProcessStartTime  = $null
-$script:PausedTime        = [TimeSpan]::Zero
-$script:PauseStarted      = $null
-$script:WorkSeconds       = 0.0
-$script:ProcessedCount    = 0
-$script:Cache             = @{ version = 9; games = @{} }
-$script:FailCounts        = @{}
-$script:LastSteamCall     = [DateTime]::MinValue
-$script:CsvWriter         = $null
+$script:Settings         = $null
+# ArrayList never auto-unwraps a single element (unlike @() / object[])
+$script:Bots             = New-Object System.Collections.ArrayList
+$script:ActiveBotIndex   = -1   # index of the bot currently selected for all tasks
+$script:Paused           = $false
+$script:StopRequested    = $false
+$script:CurrentlyPlaying = @()
+$script:ResumePlayCommand = $null   # appid list string for resume after pause
+$script:ResumePlayBots    = $null   # bots that should resume playing
+$script:SessionSuccess   = 0
+$script:SessionFailed    = 0
+$script:SessionUnlocks   = 0
+$script:OperationMode    = ''       # unlock | farm_chunk | farm_single
+$script:FarmPlaySeconds  = 0
+$script:FarmChunkSize    = 1
+$script:FarmChunkPause   = 0
+$script:FarmEndTime      = $null
+$script:PauseStarted     = $null
+$script:TotalTargets     = 0
+$script:CurrentIndex     = 0
+$script:ProcessStartTime = $null
+$script:PausedTime       = [TimeSpan]::Zero
+$script:WorkSeconds      = 0.0
+$script:ProcessedCount   = 0
+$script:TotalEstimateSeconds = 0   # whole-operation ETA baseline (farm modes)
+$script:LastEtaShown         = $null
+$script:Cache            = @{ version = 13; games = @{} }
+$script:FailCounts       = @{}
+$script:LastSteamCall    = [DateTime]::MinValue
+$script:CsvWriter        = $null
 
-# Full Steam currency list (string keys)
 $CurrencyNames = [ordered]@{
     '1'  = 'USD (United States Dollar)'
     '2'  = 'GBP (British Pound)'
@@ -117,18 +119,126 @@ $CurrencyNames = [ordered]@{
     '42' = 'RMB (Chinese Yuan - alternative)'
 }
 
+$MinListingPrice = @{
+    '1'  = 0.03; '2'  = 0.03; '3'  = 0.03; '4'  = 0.05; '5'  = 2.00
+    '6'  = 0.12; '7'  = 0.15; '8'  = 5.00; '9'  = 0.30; '10' = 500
+    '11' = 0.15; '12' = 2.00; '13' = 0.05; '14' = 1.00; '15' = 1000
+    '16' = 30;   '17' = 1.00; '18' = 3.00; '19' = 0.60; '20' = 0.05
+    '21' = 0.05; '22' = 0.05; '23' = 0.30; '24' = 3.00; '25' = 30
+    '26' = 0.15; '27' = 150;  '28' = 0.60; '29' = 0.30; '30' = 3.00
+    '31' = 0.15; '32' = 0.15; '34' = 30;   '35' = 0.15; '37' = 15
+    '38' = 0.03; '39' = 0.15; '40' = 20;   '41' = 3.00; '42' = 0.30
+}
+
 function Write-Status([string]$Msg, [string]$Color = 'Gray') {
     Write-Host $Msg -ForegroundColor $Color
 }
 
-function Get-Path($name) {
+function Get-Path([string]$name) {
     return (Join-Path $scriptDir $script:Settings.$name)
 }
 
+function New-BotObject([string]$Name, [string]$SteamId64, [string]$ApiKey) {
+    # PSCustomObject is safe; hashtables are NOT (they get enumerated by @() / foreach)
+    return [pscustomobject]@{
+        Name      = $Name
+        SteamId64 = $SteamId64
+        ApiKey    = $ApiKey
+    }
+}
+
+function Ensure-BotStorage {
+    if ($null -eq $script:Bots -or $script:Bots -isnot [System.Collections.ArrayList]) {
+        $script:Bots = New-Object System.Collections.ArrayList
+    }
+}
+
+function Get-BotCount {
+    Ensure-BotStorage
+    return [int]$script:Bots.Count
+}
+
+function Get-BotNames {
+    Ensure-BotStorage
+    $names = @()
+    for ($i = 0; $i -lt $script:Bots.Count; $i++) {
+        $n = [string]$script:Bots[$i].Name
+        if (-not [string]::IsNullOrWhiteSpace($n)) { $names += $n }
+    }
+    return $names
+}
+
+function Ensure-ActiveBotIndex {
+    Ensure-BotStorage
+    $count = [int]$script:Bots.Count
+    if ($count -eq 0) {
+        $script:ActiveBotIndex = -1
+        return
+    }
+    if ($script:ActiveBotIndex -lt 0 -or $script:ActiveBotIndex -ge $count) {
+        $script:ActiveBotIndex = 0
+    }
+}
+
+function Get-ActiveBot {
+    Ensure-ActiveBotIndex
+    if ($script:ActiveBotIndex -lt 0 -or $script:ActiveBotIndex -ge (Get-BotCount)) {
+        return $null
+    }
+    return $script:Bots[$script:ActiveBotIndex]
+}
+
+function Get-ActiveBotName {
+    $b = Get-ActiveBot
+    if ($null -eq $b) { return '(none)' }
+    return [string]$b.Name
+}
+
+function Set-ActiveBotByIndex([int]$index) {
+    Ensure-BotStorage
+    if ($index -lt 0 -or $index -ge $script:Bots.Count) { return $false }
+    $script:ActiveBotIndex = $index
+    return $true
+}
+
+function Switch-ActiveBotInteractive {
+    Ensure-BotStorage
+    $count = Get-BotCount
+    if ($count -eq 0) {
+        Write-Status 'No bots configured.' 'Red'
+        return
+    }
+    Write-Status ''
+    Write-Status '=== Switch active bot ===' 'Cyan'
+    Write-Status ('Current: {0}' -f (Get-ActiveBotName)) 'DarkGray'
+    for ($i = 0; $i -lt $count; $i++) {
+        $mark = if ($i -eq $script:ActiveBotIndex) { ' <== active' } else { '' }
+        $b = $script:Bots[$i]
+        Write-Status ('  {0}. {1}  ({2}){3}' -f ($i + 1), [string]$b.Name, [string]$b.SteamId64, $mark)
+    }
+    Write-Status '  B. Back'
+    $c = (Read-Host 'Select bot number').Trim()
+    if (Test-IsBack $c) { $script:WentBack = $true; return }
+    if ([string]::IsNullOrWhiteSpace($c)) { return }
+    if ($c -notmatch '^\d+$') {
+        Write-Status 'Invalid number.' 'Red'
+        return
+    }
+    $idx = [int]$c - 1
+    if (Set-ActiveBotByIndex $idx) {
+        Save-Config
+        Write-Status ('Active bot is now: {0}' -f (Get-ActiveBotName)) 'Green'
+    } else {
+        Write-Status 'Invalid bot number.' 'Red'
+    }
+}
+
 function Load-Config {
-    if (Test-Path $ConfigPath) {
+    Ensure-BotStorage
+    $script:Bots.Clear()
+    if (Test-Path -Path $ConfigPath) {
         try {
-            $cfg = Get-Content $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            $cfg = Get-Content -Path $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
             $script:Settings = @{}
             foreach ($k in $DefaultSettings.Keys) {
                 if ($cfg.PSObject.Properties.Name -contains $k) {
@@ -137,83 +247,272 @@ function Load-Config {
                     $script:Settings[$k] = $DefaultSettings[$k]
                 }
             }
+            if ($null -ne $cfg.Bots) {
+                # Handle both single object and array from JSON
+                $items = @()
+                if ($cfg.Bots -is [System.Array]) {
+                    $items = $cfg.Bots
+                } else {
+                    $items = @($cfg.Bots)
+                }
+                foreach ($b in $items) {
+                    if ($null -eq $b) { continue }
+                    $name = ''
+                    $sid  = ''
+                    $key  = ''
+                    try { $name = [string]$b.Name } catch { continue }
+                    try { $sid  = [string]$b.SteamId64 } catch {}
+                    try { $key  = [string]$b.ApiKey } catch {}
+                    if ([string]::IsNullOrWhiteSpace($name)) { continue }
+                    [void]$script:Bots.Add((New-BotObject -Name $name -SteamId64 $sid -ApiKey $key))
+                }
+            }
+            # Restore active bot by name
+            $script:ActiveBotIndex = 0
+            if ($cfg.ActiveBotName -and $script:Bots.Count -gt 0) {
+                $wanted = [string]$cfg.ActiveBotName
+                for ($i = 0; $i -lt $script:Bots.Count; $i++) {
+                    if ([string]$script:Bots[$i].Name -eq $wanted) {
+                        $script:ActiveBotIndex = $i
+                        break
+                    }
+                }
+            }
+            Ensure-ActiveBotIndex
             return
-        } catch {}
+        } catch {
+            Write-Status ('Config load error: {0}' -f $_.Exception.Message) 'Yellow'
+        }
     }
     $script:Settings = $DefaultSettings.Clone()
+    Ensure-BotStorage
+    $script:ActiveBotIndex = -1
 }
 
 function Save-Config {
     try {
-        $json = $script:Settings | ConvertTo-Json -Depth 5
+        Ensure-BotStorage
+        Ensure-ActiveBotIndex
+        $botArr = New-Object System.Collections.ArrayList
+        for ($i = 0; $i -lt $script:Bots.Count; $i++) {
+            $b = $script:Bots[$i]
+            [void]$botArr.Add([ordered]@{
+                Name      = [string]$b.Name
+                SteamId64 = [string]$b.SteamId64
+                ApiKey    = [string]$b.ApiKey
+            })
+        }
+        $out = [ordered]@{}
+        foreach ($k in $script:Settings.Keys) {
+            $out[$k] = $script:Settings[$k]
+        }
+        $out['Bots'] = $botArr
+        $out['ActiveBotName'] = Get-ActiveBotName
+        $json = $out | ConvertTo-Json -Depth 6
         [System.IO.File]::WriteAllText($ConfigPath, $json, (New-Object System.Text.UTF8Encoding $false))
     } catch {
-        Write-Status "Could not save config." 'Yellow'
+        Write-Status ('Could not save config: {0}' -f $_.Exception.Message) 'Yellow'
     }
 }
 
 function Test-SteamApiKey([string]$key) {
     if ([string]::IsNullOrWhiteSpace($key) -or $key.Length -lt 20) { return $false }
     try {
-        $url = "https://api.steampowered.com/ISteamUser/GetPlayerSummaries/v2/?key=$key&steamids=76561197960435530"
+        $url = 'https://api.steampowered.com/ISteamUser/GetPlayerSummaries/v2/?key={0}&steamids=76561197960435530' -f $key
         $r = Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 12
         $j = $r.Content | ConvertFrom-Json
         return ($null -ne $j.response)
-    } catch { return $false }
+    } catch {
+        return $false
+    }
 }
 
 function Test-SteamId64([string]$id) {
     return ($id -match '^7656119\d{10}$')
 }
 
-function Ensure-Credentials {
-    Write-Status ""
-    Write-Status "=== Checking required settings ===" 'Cyan'
-
-    $needSave = $false
-
-    while ([string]::IsNullOrWhiteSpace($script:Settings.BotNames)) {
-        Write-Status "Bot name(s) required. Example: MyBot   or  Bot1,Bot2,Bot3" 'Yellow'
-        Write-Status "All listed bots will receive play/aset commands." 'DarkGray'
-        $script:Settings.BotNames = Read-Host "Enter ASF bot name(s)"
-        $needSave = $true
+function Add-BotInteractive {
+    Ensure-BotStorage
+    Write-Status ''
+    Write-Status '=== Add new bot ===' 'Cyan'
+    $name = Read-Host 'ASF bot name'
+    if ([string]::IsNullOrWhiteSpace($name)) {
+        Write-Status 'Cancelled.' 'Yellow'
+        return
     }
-    $script:BotList = @($script:Settings.BotNames -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-
-    while (-not (Test-SteamId64 $script:Settings.SteamId64)) {
-        Write-Status "SteamID64 required (17 digits, starts with 7656119...)" 'Yellow'
-        Write-Status "Used for library scan, achievements check and inventory." 'DarkGray'
-        $script:Settings.SteamId64 = Read-Host "Enter SteamID64"
-        if (-not (Test-SteamId64 $script:Settings.SteamId64)) {
-            Write-Status "Invalid SteamID64 format. Try again." 'Red'
+    for ($i = 0; $i -lt $script:Bots.Count; $i++) {
+        if ([string]$script:Bots[$i].Name -eq $name) {
+            Write-Status 'Bot with this name already exists.' 'Red'
+            return
         }
-        $needSave = $true
     }
+    $sid = ''
+    while (-not (Test-SteamId64 $sid)) {
+        Write-Status 'SteamID64 looks like: 7656119********** (17 digits, starts with 7656119)' 'DarkGray'
+        Write-Status 'Find it: Steam -> profile -> account details, or steamid.io' 'DarkGray'
+        $sid = Read-Host ('SteamID64 for {0}' -f $name)
+        if (-not (Test-SteamId64 $sid)) { Write-Status 'Invalid SteamID64' 'Red' }
+    }
+    $key = ''
+    while (-not (Test-SteamApiKey $key)) {
+        Write-Status 'Get your Steam Web API key here (free):' 'DarkGray'
+        Write-Status 'https://steamcommunity.com/dev/apikey' 'Cyan'
+        $key = Read-Host ('Steam API Key for {0}' -f $name)
+        if (-not (Test-SteamApiKey $key)) { Write-Status 'Invalid API Key' 'Red' }
+    }
+    [void]$script:Bots.Add((New-BotObject -Name $name -SteamId64 $sid -ApiKey $key))
+    if ($script:Bots.Count -eq 1 -or $script:ActiveBotIndex -lt 0) {
+        $script:ActiveBotIndex = 0
+    }
+    Save-Config
+    Write-Status ('Bot ''{0}'' added. Total bots: {1} | Active: {2}' -f $name, $script:Bots.Count, (Get-ActiveBotName)) 'Green'
+}
 
-    while (-not (Test-SteamApiKey $script:Settings.SteamApiKey)) {
-        Write-Status "Steam Web API Key required." 'Yellow'
-        Write-Status "Get it here: https://steamcommunity.com/dev/apikey" 'DarkGray'
-        $script:Settings.SteamApiKey = Read-Host "Enter Steam API Key"
-        if (-not (Test-SteamApiKey $script:Settings.SteamApiKey)) {
-            Write-Status "API Key appears invalid or Steam is not responding. Try again." 'Red'
+function Ensure-BotsConfigured {
+    Ensure-BotStorage
+    while ((Get-BotCount) -eq 0) {
+        Write-Status ''
+        Write-Status 'No bots configured. Add at least one bot.' 'Yellow'
+        Add-BotInteractive
+    }
+    $changed = $false
+    for ($i = 0; $i -lt $script:Bots.Count; $i++) {
+        $b = $script:Bots[$i]
+        while ([string]::IsNullOrWhiteSpace([string]$b.Name)) {
+            $b.Name = Read-Host ('Bot #{0} name is empty. Enter ASF bot name' -f ($i + 1))
+            $changed = $true
         }
-        $needSave = $true
+        while (-not (Test-SteamId64 ([string]$b.SteamId64))) {
+            Write-Status ('Bot ''{0}'': invalid SteamID64' -f $b.Name) 'Yellow'
+            Write-Status 'SteamID64 example: 7656119********** (17 digits)' 'DarkGray'
+            $b.SteamId64 = Read-Host ('Enter SteamID64 for {0}' -f $b.Name)
+            $changed = $true
+        }
+        while (-not (Test-SteamApiKey ([string]$b.ApiKey))) {
+            Write-Status ('Bot ''{0}'': invalid API Key' -f $b.Name) 'Yellow'
+            Write-Status 'Get API key: https://steamcommunity.com/dev/apikey' 'Cyan'
+            $b.ApiKey = Read-Host ('Enter Steam API Key for {0}' -f $b.Name)
+            $changed = $true
+        }
+        $script:Bots[$i] = $b
     }
+    if ($changed) { Save-Config }
+    Ensure-ActiveBotIndex
+    Write-Status ('Bots ready ({0}): {1} | Active: {2}' -f (Get-BotCount), ((Get-BotNames) -join ', '), (Get-ActiveBotName)) 'Green'
+}
 
-    if ($needSave) {
-        Save-Config
-        Write-Status "Settings saved to $($DefaultSettings.ConfigFile)" 'Green'
-    } else {
-        Write-Status "Credentials OK" 'Green'
+function Select-BotMenu {
+    # Used only in Bot Manager (edit/delete) - pick any bot from the list
+    Ensure-BotStorage
+    $count = Get-BotCount
+    if ($count -eq 0) {
+        Write-Status 'No bots configured.' 'Red'
+        return $null
+    }
+    Write-Status ''
+    Write-Status 'Select bot:' 'Cyan'
+    for ($i = 0; $i -lt $count; $i++) {
+        $b = $script:Bots[$i]
+        $mark = if ($i -eq $script:ActiveBotIndex) { ' <== active' } else { '' }
+        Write-Status ('  {0}. {1}  ({2}){3}' -f ($i + 1), [string]$b.Name, [string]$b.SteamId64, $mark)
+    }
+    Write-Status '  B. Back'
+    $c = (Read-Host 'Number').Trim()
+    if (Test-IsBack $c) { $script:WentBack = $true; return $null }
+    if ([string]::IsNullOrWhiteSpace($c)) { return $null }
+    if ($c -notmatch '^\d+$') { return $null }
+    $idx = [int]$c
+    if ($idx -lt 1 -or $idx -gt $count) { return $null }
+    return $script:Bots[$idx - 1]
+}
+
+function Manage-Bots {
+    while ($true) {
+        Ensure-BotStorage
+        Ensure-ActiveBotIndex
+        Write-Status ''
+        Write-Status '=== Bot Manager ===' 'Cyan'
+        Write-Status ('Active bot: {0}' -f (Get-ActiveBotName)) 'Green'
+        if ($script:Bots.Count -eq 0) {
+            Write-Status '  (no bots)' 'DarkGray'
+        } else {
+            for ($i = 0; $i -lt $script:Bots.Count; $i++) {
+                $b = $script:Bots[$i]
+                $keyPrev = if ([string]$b.ApiKey.Length -gt 6) { ([string]$b.ApiKey).Substring(0, 6) + '...' } else { '???' }
+                $mark = if ($i -eq $script:ActiveBotIndex) { ' <== active' } else { '' }
+                Write-Status ('  {0}. {1} | {2} | key={3}{4}' -f ($i + 1), $b.Name, $b.SteamId64, $keyPrev, $mark)
+            }
+        }
+        Write-Status ''
+        Write-Status '1. Add bot'
+        Write-Status '2. Edit bot'
+        Write-Status '3. Delete bot'
+        Write-Status '4. Switch active bot  (all tasks use this bot)'
+        Write-Status 'B. Back'
+        $c = Read-Host 'Choice'
+        if (Test-IsBack $c) { $script:WentBack = $true; return }
+        switch ($c) {
+            '1' {
+                Add-BotInteractive
+                # If this was the first bot, make it active
+                if ((Get-BotCount) -eq 1) { $script:ActiveBotIndex = 0; Save-Config }
+            }
+            '2' {
+                $bot = Select-BotMenu
+                if ($null -eq $bot) { continue }
+                Write-Status ('Editing bot: {0}' -f $bot.Name) 'Cyan'
+                if ((Read-Host 'Change name? (Y/N)') -match '^[Yy]') {
+                    $newName = Read-Host 'New ASF bot name'
+                    if (-not [string]::IsNullOrWhiteSpace($newName)) { $bot.Name = $newName }
+                }
+                if ((Read-Host 'Change SteamID64? (Y/N)') -match '^[Yy]') {
+                    Write-Status 'SteamID64 example: 7656119********** (17 digits)' 'DarkGray'
+                    $sid = Read-Host 'New SteamID64'
+                    if (Test-SteamId64 $sid) { $bot.SteamId64 = $sid } else { Write-Status 'Invalid, kept old.' 'Red' }
+                }
+                if ((Read-Host 'Change API Key? (Y/N)') -match '^[Yy]') {
+                    Write-Status 'Get API key: https://steamcommunity.com/dev/apikey' 'Cyan'
+                    $key = Read-Host 'New API Key'
+                    if (Test-SteamApiKey $key) { $bot.ApiKey = $key } else { Write-Status 'Invalid, kept old.' 'Red' }
+                }
+                for ($i = 0; $i -lt $script:Bots.Count; $i++) {
+                    if ([string]$script:Bots[$i].SteamId64 -eq [string]$bot.SteamId64 -or [string]$script:Bots[$i].Name -eq [string]$bot.Name) {
+                        $script:Bots[$i] = $bot
+                        break
+                    }
+                }
+                Save-Config
+                Write-Status 'Saved.' 'Green'
+            }
+            '3' {
+                $bot = Select-BotMenu
+                if ($null -eq $bot) { continue }
+                if ((Read-Host ('Delete bot ''{0}''? (Y/N)' -f $bot.Name)) -match '^[Yy]') {
+                    $wasActive = ([string]$bot.Name -eq (Get-ActiveBotName))
+                    for ($i = $script:Bots.Count - 1; $i -ge 0; $i--) {
+                        if ([string]$script:Bots[$i].Name -eq [string]$bot.Name) {
+                            $script:Bots.RemoveAt($i)
+                        }
+                    }
+                    Ensure-ActiveBotIndex
+                    if ($wasActive -and (Get-BotCount) -gt 0) {
+                        Write-Status ('Active bot switched to: {0}' -f (Get-ActiveBotName)) 'Yellow'
+                    }
+                    Save-Config
+                    Write-Status 'Deleted.' 'Green'
+                }
+            }
+            '4' { Switch-ActiveBotInteractive }
+        }
     }
 }
 
 function Get-AsfUrl([string]$Path) {
     $base = $script:Settings.ASFBaseUrl.TrimEnd('/')
-    $url = "$base/$Path"
+    $url = '{0}/{1}' -f $base, $Path
     if (-not [string]::IsNullOrWhiteSpace($script:Settings.IpcPassword)) {
         $sep = if ($url.Contains('?')) { '&' } else { '?' }
-        $url += "${sep}password=" + [uri]::EscapeDataString($script:Settings.IpcPassword)
+        $url = '{0}{1}password={2}' -f $url, $sep, [uri]::EscapeDataString($script:Settings.IpcPassword)
     }
     return $url
 }
@@ -241,18 +540,103 @@ function Invoke-AsfCommand([string]$Command) {
     }
 }
 
+function Reset-BotState([string]$BotName) {
+    # reset clears play/Farming status (fixes empty "()" non-Steam game),
+    # resume returns the bot to normal automatic ASF operation.
+    if ([string]::IsNullOrWhiteSpace($BotName)) { return }
+    try { $null = Invoke-AsfCommand ('reset {0}' -f $BotName) } catch {}
+    Start-Sleep -Milliseconds 400
+    try { $null = Invoke-AsfCommand ('resume {0}' -f $BotName) } catch {}
+}
+
+function Start-SleepInterruptible {
+    param([int]$Seconds)
+    # Sleep that still reacts to [S] Stop / [P] Pause hotkeys
+    if ($Seconds -lt 1) { return }
+    $end = [DateTime]::UtcNow.AddSeconds($Seconds)
+    while ([DateTime]::UtcNow -lt $end) {
+        if ($script:StopRequested) { return }
+        Process-Hotkeys
+        if ($script:StopRequested) { return }
+        Start-Sleep -Milliseconds 400
+    }
+}
+
+function Get-MarketDelaySeconds {
+    # Safer delay between Steam market price requests (one item at a time).
+    # Base default 10s + random 2-6s => ~12-16s per request to reduce temp bans.
+    $base = 10.0
+    try { $base = [double]$script:Settings.MarketDelaySeconds } catch {}
+    if ($base -lt 8) { $base = 8 }
+    $jitter = Get-Random -Minimum 2.0 -Maximum 6.5
+    return ($base + $jitter)
+}
+
+
+
 function Stop-AllPlaying {
-    if ($script:CurrentlyPlaying.Count -eq 0 -and $script:BotList.Count -eq 0) { return }
-    Write-Status "Stopping running games on all bots..." 'Yellow'
-    foreach ($bot in $script:BotList) {
-        try { $null = Invoke-AsfCommand "play $bot 0" } catch {}
+    # reset every known bot so Steam status is fully cleared
+    Ensure-BotStorage
+    for ($i = 0; $i -lt $script:Bots.Count; $i++) {
+        $bn = [string]$script:Bots[$i].Name
+        if ([string]::IsNullOrWhiteSpace($bn)) { continue }
+        Reset-BotState $bn
+    }
+    $ab = Get-ActiveBot
+    if ($null -ne $ab -and -not [string]::IsNullOrWhiteSpace([string]$ab.Name)) {
+        Reset-BotState ([string]$ab.Name)
+    }
+    $script:CurrentlyPlaying = @()
+    $script:ResumePlayCommand = $null
+    $script:ResumePlayBots = $null
+}
+
+function Start-PlayingBots {
+    param($bots, $appList)
+    $appList = [string]$appList
+    $script:ResumePlayCommand = $appList
+    $script:ResumePlayBots = New-Object System.Collections.ArrayList
+    foreach ($bot in @($bots)) {
+        if ($null -eq $bot) { continue }
+        $bn = [string]$bot.Name
+        if ([string]::IsNullOrWhiteSpace($bn)) { continue }
+        [void]$script:ResumePlayBots.Add($bot)
+        if (Ensure-BotOnline $bn) {
+            $null = Invoke-AsfCommand ('play {0} {1}' -f $bn, $appList)
+        }
+    }
+    $script:CurrentlyPlaying = @($appList -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^\d+$' })
+}
+
+function Resume-PlayingIfNeeded {
+    if ([string]::IsNullOrWhiteSpace([string]$script:ResumePlayCommand)) { return }
+    if ($null -eq $script:ResumePlayBots -or $script:ResumePlayBots.Count -eq 0) { return }
+    foreach ($bot in $script:ResumePlayBots) {
+        if ($null -eq $bot) { continue }
+        $bn = [string]$bot.Name
+        if ([string]::IsNullOrWhiteSpace($bn)) { continue }
+        if (Ensure-BotOnline $bn) {
+            $null = Invoke-AsfCommand ('play {0} {1}' -f $bn, $script:ResumePlayCommand)
+        }
+    }
+}
+
+function Pause-PlayingKeepResume {
+    # Stop games but keep ResumePlayCommand so R can restart play
+    Ensure-BotStorage
+    for ($i = 0; $i -lt $script:Bots.Count; $i++) {
+        $bn = [string]$script:Bots[$i].Name
+        if (-not [string]::IsNullOrWhiteSpace($bn)) {
+            # play 0 stops current games; reset is only at full stop
+            try { $null = Invoke-AsfCommand ('play {0} 0' -f $bn) } catch {}
+        }
     }
     $script:CurrentlyPlaying = @()
 }
 
 function Ensure-BotOnline([string]$BotName) {
     try {
-        $url = Get-AsfUrl ("Bot/" + $BotName)
+        $url = Get-AsfUrl ('Bot/' + $BotName)
         $resp = Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 10
         $obj = $resp.Content | ConvertFrom-Json
         $connected = $true
@@ -262,10 +646,9 @@ function Ensure-BotOnline([string]$BotName) {
         }
         if ($connected) { return $true }
     } catch {}
-
     if ($script:Settings.AutoResumeBot) {
-        Write-Status "Bot $BotName offline, trying resume..." 'Yellow'
-        $null = Invoke-AsfCommand "resume $BotName"
+        Write-Status ('Bot {0} offline, trying resume...' -f $BotName) 'Yellow'
+        $null = Invoke-AsfCommand ('resume {0}' -f $BotName)
         Start-Sleep -Seconds 6
         return $true
     }
@@ -273,15 +656,38 @@ function Ensure-BotOnline([string]$BotName) {
 }
 
 function Wait-SteamApi {
-    $need = [TimeSpan]::FromSeconds($script:Settings.SteamApiDelaySeconds)
+    # Global throttle for Steam Web API (GetOwnedGames / achievements / schema).
+    # Base delay + small jitter so large libraries (10k-100k apps) stay under rate limits.
+    $base = 2.2
+    try { $base = [double]$script:Settings.SteamApiDelaySeconds } catch {}
+    if ($base -lt 1.5) { $base = 1.5 }
+    $jitter = Get-Random -Minimum 0.3 -Maximum 1.2
+    $need = [TimeSpan]::FromSeconds($base + $jitter)
     $elapsed = [DateTime]::UtcNow - $script:LastSteamCall
-    if ($elapsed -lt $need) { Start-Sleep -Seconds ($need - $elapsed).TotalSeconds }
+    if ($elapsed -lt $need) {
+        $waitSec = ($need - $elapsed).TotalSeconds
+        if ($waitSec -gt 0) {
+            if (Get-Command Start-SleepInterruptible -ErrorAction SilentlyContinue) {
+                Start-SleepInterruptible -Seconds ([Math]::Ceiling($waitSec))
+            } else {
+                Start-Sleep -Seconds $waitSec
+            }
+        }
+    }
     $script:LastSteamCall = [DateTime]::UtcNow
 }
 
-function Get-OwnedAppIds {
+function Wait-AsfCommand {
+    # Mild pacing between ASF IPC commands (aset/play/reset) on huge unlock runs
+    $ms = 400
+    try { $ms = [int]$script:Settings.AsfCommandDelayMs } catch {}
+    if ($ms -lt 200) { $ms = 200 }
+    Start-Sleep -Milliseconds $ms
+}
+
+function Get-OwnedAppIds([string]$ApiKey, [string]$SteamId64) {
     Wait-SteamApi
-    $url = "https://api.steampowered.com/IPlayerService/GetOwnedGames/v0001/?key=$($script:Settings.SteamApiKey)&steamid=$($script:Settings.SteamId64)&include_appinfo=0&include_played_free_games=1&skip_unvetted_apps=0&format=json"
+    $url = 'https://api.steampowered.com/IPlayerService/GetOwnedGames/v0001/?key={0}&steamid={1}&include_appinfo=0&include_played_free_games=1&skip_unvetted_apps=0&format=json' -f $ApiKey, $SteamId64
     $r = Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 60
     $json = $r.Content | ConvertFrom-Json
     $list = @()
@@ -291,75 +697,90 @@ function Get-OwnedAppIds {
     return $list
 }
 
-function Get-SchemaCount([string]$AppId) {
+function Get-SchemaCount([string]$ApiKey, [string]$AppId) {
     Wait-SteamApi
     try {
-        $url = "https://api.steampowered.com/ISteamUserStats/GetSchemaForGame/v2/?key=$($script:Settings.SteamApiKey)&appid=$AppId"
+        $url = 'https://api.steampowered.com/ISteamUserStats/GetSchemaForGame/v2/?key={0}&appid={1}' -f $ApiKey, $AppId
         $r = Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 20
         $json = $r.Content | ConvertFrom-Json
         if ($json.game.availableGameStats.achievements) {
             return @($json.game.availableGameStats.achievements).Count
         }
         return 0
-    } catch { return -1 }
+    } catch {
+        return -1
+    }
 }
 
-function Get-PlayerAchieved([string]$AppId) {
+function Get-PlayerAchieved([string]$ApiKey, [string]$SteamId64, [string]$AppId) {
     Wait-SteamApi
     try {
-        $url = "https://api.steampowered.com/ISteamUserStats/GetPlayerAchievements/v1/?key=$($script:Settings.SteamApiKey)&steamid=$($script:Settings.SteamId64)&appid=$AppId"
+        $url = 'https://api.steampowered.com/ISteamUserStats/GetPlayerAchievements/v1/?key={0}&steamid={1}&appid={2}' -f $ApiKey, $SteamId64, $AppId
         $r = Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 20
         $json = $r.Content | ConvertFrom-Json
-        if (-not $json.playerstats.success) { return @{ Ok = $false; Achieved = 0; Total = 0 } }
+        if (-not $json.playerstats.success) {
+            return @{ Ok = $false; Achieved = 0; Total = 0 }
+        }
         $items = @($json.playerstats.achievements)
         $ach = ($items | Where-Object { $_.achieved -eq 1 }).Count
         return @{ Ok = $true; Achieved = $ach; Total = $items.Count }
-    } catch { return @{ Ok = $false; Achieved = 0; Total = 0 } }
+    } catch {
+        return @{ Ok = $false; Achieved = 0; Total = 0 }
+    }
 }
 
 function Load-IdList([string]$path) {
-    if (-not (Test-Path $path)) { return @() }
-    return @(Get-Content $path -Encoding UTF8 | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^\d+$' } | Select-Object -Unique)
+    if (-not (Test-Path -Path $path)) { return @() }
+    # Accept pure AppIDs (blacklist / incomplete) and SteamID64|AppID (server-side)
+    return @(Get-Content -Path $path -Encoding UTF8 |
+        ForEach-Object { $_.Trim() } |
+        Where-Object { $_ -match '^\d+$' -or $_ -match '^\d+\|\d+$' } |
+        Select-Object -Unique)
 }
 
 function Save-IdList([string]$path, [string[]]$ids) {
-    $ids | Select-Object -Unique | Set-Content $path -Encoding UTF8
+    $ids | Select-Object -Unique | Set-Content -Path $path -Encoding UTF8
+}
+
+function Get-CacheKey([string]$SteamId64, [string]$AppId) {
+    return ('{0}:{1}' -f $SteamId64, $AppId)
 }
 
 function Load-Cache {
     $path = Get-Path 'CacheFile'
-    if (Test-Path $path) {
-        try {
-            $obj = Get-Content $path -Raw -Encoding UTF8 | ConvertFrom-Json
-            if ($obj.games) {
-                foreach ($p in $obj.games.PSObject.Properties) {
-                    $script:Cache.games[$p.Name] = @{
-                        schemaTotal = $p.Value.schemaTotal
-                        achieved    = $p.Value.achieved
-                        lastCheck   = $p.Value.lastCheck
-                    }
+    if (-not (Test-Path -Path $path)) { return }
+    try {
+        $obj = Get-Content -Path $path -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($obj.games) {
+            foreach ($p in $obj.games.PSObject.Properties) {
+                $script:Cache.games[$p.Name] = @{
+                    schemaTotal = $p.Value.schemaTotal
+                    achieved    = $p.Value.achieved
+                    lastCheck   = $p.Value.lastCheck
+                    lastUnlock  = $(if ($p.Value.PSObject.Properties.Name -contains 'lastUnlock') { $p.Value.lastUnlock } else { $null })
                 }
             }
-        } catch {}
-    }
+        }
+    } catch {}
 }
 
 function Save-Cache {
     try {
         $path = Get-Path 'CacheFile'
-        $out = @{ version = 9; games = $script:Cache.games }
-        [System.IO.File]::WriteAllText($path, ($out | ConvertTo-Json -Depth 5), (New-Object System.Text.UTF8Encoding $false))
+        $out = @{ version = 14; games = $script:Cache.games }
+        [System.IO.File]::WriteAllText($path, ($out | ConvertTo-Json -Depth 6), (New-Object System.Text.UTF8Encoding $false))
     } catch {}
 }
 
 function Load-FailCounts {
     $path = Get-Path 'FailCountFile'
-    if (Test-Path $path) {
-        try {
-            $obj = Get-Content $path -Raw -Encoding UTF8 | ConvertFrom-Json
-            foreach ($p in $obj.PSObject.Properties) { $script:FailCounts[$p.Name] = [int]$p.Value }
-        } catch {}
-    }
+    if (-not (Test-Path -Path $path)) { return }
+    try {
+        $obj = Get-Content -Path $path -Raw -Encoding UTF8 | ConvertFrom-Json
+        foreach ($p in $obj.PSObject.Properties) {
+            $script:FailCounts[$p.Name] = [int]$p.Value
+        }
+    } catch {}
 }
 
 function Save-FailCounts {
@@ -369,84 +790,202 @@ function Save-FailCounts {
     } catch {}
 }
 
-function Register-Result([string]$AppId, [bool]$ok) {
+function Register-Result([string]$SteamId64, [string]$AppId, [bool]$ok) {
+    $fk = Get-CacheKey $SteamId64 $AppId
     if ($ok) {
-        $script:FailCounts[$AppId] = 0
+        $script:FailCounts[$fk] = 0
+        # Mark as complete in achievement cache so scan/unlock skip it next time
+        if (-not $script:Cache.games.ContainsKey($fk)) {
+            $script:Cache.games[$fk] = @{ schemaTotal = $null; achieved = $null; lastCheck = $null }
+        }
+        $e = $script:Cache.games[$fk]
+        if ($null -ne $e.schemaTotal -and [int]$e.schemaTotal -gt 0) {
+            $e.achieved = $e.schemaTotal
+        } else {
+            # Unknown schema - force refresh on next scan but record unlock time
+            $e.achieved = $e.schemaTotal
+        }
+        $e.lastUnlock = (Get-Date).ToUniversalTime().ToString('o')
+        $e.lastCheck = (Get-Date).ToUniversalTime().ToString('o')
+        $script:Cache.games[$fk] = $e
+        Save-Cache
     } else {
-        if (-not $script:FailCounts.ContainsKey($AppId)) { $script:FailCounts[$AppId] = 0 }
-        $script:FailCounts[$AppId]++
-        if ($script:FailCounts[$AppId] -ge $script:Settings.FailuresBeforeServerSide) {
+        if (-not $script:FailCounts.ContainsKey($fk)) { $script:FailCounts[$fk] = 0 }
+        $script:FailCounts[$fk]++
+        if ($script:FailCounts[$fk] -ge $script:Settings.FailuresBeforeServerSide) {
             $ssPath = Get-Path 'ServerSideFile'
             $list = Load-IdList $ssPath
-            if ($AppId -notin $list) {
-                $list += $AppId
+            $tag = '{0}|{1}' -f $SteamId64, $AppId
+            if ($tag -notin $list) {
+                $list += $tag
                 Save-IdList $ssPath $list
-                Write-Status "  Moved to server-side list after multiple failures" 'Yellow'
+                Write-Status '  Moved to server-side list after multiple failures' 'Yellow'
             }
         }
     }
     Save-FailCounts
 }
 
-function Get-GameStatus([string]$AppId, [bool]$Force = $false) {
-    if (-not $script:Cache.games.ContainsKey($AppId)) {
-        $script:Cache.games[$AppId] = @{ schemaTotal = $null; achieved = $null; lastCheck = $null }
+function Get-GameStatus($bot, [string]$AppId, [bool]$Force = $false) {
+    # Uses cache aggressively. Prefer GetPlayerAchievements only (1 API call):
+    # it returns both achieved count and total - schema call is fallback only.
+    $ck = Get-CacheKey $bot.SteamId64 $AppId
+    if (-not $script:Cache.games.ContainsKey($ck)) {
+        $script:Cache.games[$ck] = @{ schemaTotal = $null; achieved = $null; lastCheck = $null }
     }
-    $e = $script:Cache.games[$AppId]
-
+    $e = $script:Cache.games[$ck]
     $need = $Force -or ($null -eq $e.schemaTotal) -or ($null -eq $e.lastCheck)
     if (-not $need -and $e.lastCheck) {
         try {
-            $age = ([DateTime]::UtcNow - [DateTime]::Parse($e.lastCheck)).TotalHours
-            if ($age -gt 36) { $need = $true }
-        } catch { $need = $true }
+            $ageH = ([DateTime]::UtcNow - [DateTime]::Parse($e.lastCheck)).TotalHours
+            $complete = ($null -ne $e.schemaTotal -and $null -ne $e.achieved -and [int]$e.schemaTotal -gt 0 -and [int]$e.achieved -ge [int]$e.schemaTotal)
+            $freshH = 48.0
+            if ($complete) {
+                try { $freshH = [double]$script:Settings.CacheFreshHoursComplete } catch { $freshH = 168.0 }
+            } else {
+                try { $freshH = [double]$script:Settings.CacheFreshHoursIncomplete } catch { $freshH = 48.0 }
+            }
+            if ($ageH -gt $freshH) { $need = $true }
+        } catch {
+            $need = $true
+        }
     }
-
     if ($need) {
-        $schema = Get-SchemaCount $AppId
-        $prog = Get-PlayerAchieved $AppId
-        $e.schemaTotal = [Math]::Max(0, $schema)
+        # 1 call first
+        $prog = Get-PlayerAchieved $bot.ApiKey $bot.SteamId64 $AppId
         if ($prog.Ok) {
             $e.achieved = $prog.Achieved
-            if ($prog.Total -gt $e.schemaTotal) { $e.schemaTotal = $prog.Total }
+            $e.schemaTotal = [Math]::Max(0, [int]$prog.Total)
+        } else {
+            # Fallback schema only when player stats unavailable
+            $schema = Get-SchemaCount $bot.ApiKey $AppId
+            if ($schema -ge 0) {
+                $e.schemaTotal = [Math]::Max(0, $schema)
+            } else {
+                $e.schemaTotal = 0
+            }
+            if ($null -eq $e.achieved) { $e.achieved = 0 }
         }
         $e.lastCheck = ([DateTime]::UtcNow).ToString('o')
+        $script:Cache.games[$ck] = $e
     }
-
     $has = ($e.schemaTotal -gt 0)
     $incomplete = $has -and ($e.achieved -lt $e.schemaTotal)
     return @{ Has = $has; Incomplete = $incomplete; Schema = $e.schemaTotal; Achieved = $e.achieved }
 }
 
-function Get-ElapsedAndEta {
-    if (-not $script:ProcessStartTime) { return @{ Elapsed = '-'; ETA = '-' } }
+function Format-EtaSeconds([int]$sec) {
+    if ($sec -lt 0) { $sec = 0 }
+    if ($sec -lt 60) { return "$sec sec" }
+    if ($sec -lt 3600) { return ('{0}m {1}s' -f [int]($sec / 60), ($sec % 60)) }
+    return ('{0}h {1}m' -f [int]($sec / 3600), [int](($sec % 3600) / 60))
+}
 
+function Get-ActiveElapsed {
+    if (-not $script:ProcessStartTime) { return [TimeSpan]::Zero }
     $elapsed = [DateTime]::UtcNow - $script:ProcessStartTime - $script:PausedTime
     if ($script:Paused -and $script:PauseStarted) {
-        $elapsed -= ([DateTime]::UtcNow - $script:PauseStarted)
+        $elapsed = $elapsed - ([DateTime]::UtcNow - $script:PauseStarted)
     }
+    if ($elapsed.TotalSeconds -lt 0) { return [TimeSpan]::Zero }
+    return $elapsed
+}
 
+function Get-ElapsedAndEta {
+    if (-not $script:ProcessStartTime) { return @{ Elapsed = '-'; ETA = '-' } }
+    $elapsed = Get-ActiveElapsed
     $elapsedStr = '{0:hh\:mm\:ss}' -f $elapsed
     $etaStr = 'calculating...'
+    $mode = [string]$script:OperationMode
 
-    if ($script:ProcessedCount -ge 2 -and $script:TotalTargets -gt 0) {
-        $avg = $script:WorkSeconds / $script:ProcessedCount
-        $left = $script:TotalTargets - $script:CurrentIndex
-        if ($left -lt 0) { $left = 0 }
-        $sec = [int]($avg * $left)
-        if ($sec -lt 60) { $etaStr = "$sec sec" }
-        elseif ($sec -lt 3600) { $etaStr = "$([int]($sec/60))m $($sec%60)s" }
-        else { $etaStr = "$([int]($sec/3600))h $([int](($sec%3600)/60))m" }
+    # Prefer fixed total-operation estimate when known (farm modes)
+    if ($script:TotalEstimateSeconds -gt 0 -and ($mode -eq 'farm_chunk' -or $mode -eq 'farm_single')) {
+        if ($script:Paused) {
+            $etaStr = 'paused'
+        } else {
+            $left = [int]([Math]::Max(0, $script:TotalEstimateSeconds - $elapsed.TotalSeconds))
+            $etaStr = Format-EtaSeconds $left
+        }
     }
+    elseif ($mode -eq 'unlock' -and $script:TotalTargets -gt 0) {
+        $done = [Math]::Max(0, [int]$script:ProcessedCount)
+        $leftItems = [Math]::Max(0, $script:TotalTargets - $done)
+        if ($done -ge 1 -and $script:WorkSeconds -gt 0) {
+            $avg = $script:WorkSeconds / $done
+            $etaStr = Format-EtaSeconds ([int]($avg * $leftItems))
+        } else {
+            $etaStr = 'calculating...'
+        }
+    }
+    elseif ($script:ProcessedCount -ge 1 -and $script:TotalTargets -gt 0 -and $script:WorkSeconds -gt 0) {
+        $avg = $script:WorkSeconds / $script:ProcessedCount
+        $leftItems = [Math]::Max(0, $script:TotalTargets - $script:ProcessedCount)
+        $etaStr = Format-EtaSeconds ([int]($avg * $leftItems))
+    }
+
     return @{ Elapsed = $elapsedStr; ETA = $etaStr }
 }
 
-function Show-StatusLine {
-    $t = Get-ElapsedAndEta
-    $state = if ($script:StopRequested) { 'STOPPING' } elseif ($script:Paused) { 'PAUSED' } else { 'RUNNING' }
-    $color = if ($script:Paused) { 'Yellow' } else { 'Green' }
-    Write-Host ("[P] Pause  [R] Resume  [S] Stop | {0} | Elapsed: {1} | ETA: {2} | Unlocks: {3}" -f $state, $t.Elapsed, $t.ETA, $script:SessionUnlocks) -ForegroundColor $color
+function Show-HotkeyHelp {
+    Write-Host 'Hotkeys: [P] Pause (stops game)   [R] Resume   [S] Stop' -ForegroundColor Red
 }
+
+function Show-EtaLine {
+    # Separate ETA line for the WHOLE operation (not per-game)
+    $t = Get-ElapsedAndEta
+    Write-Host ('>>> ETA (whole operation): {0}  |  Elapsed: {1}' -f $t.ETA, $t.Elapsed) -ForegroundColor Cyan
+    $script:LastEtaShown = [DateTime]::UtcNow
+}
+
+function Show-EtaAndHotkeys {
+    # ETA first, hotkeys on the next line
+    Show-EtaLine
+    Show-HotkeyHelp
+}
+
+function Show-EtaIfDue {
+    # Repeat ETA + hotkeys every 5 minutes (and on first call)
+    if (-not $script:LastEtaShown) {
+        Show-EtaAndHotkeys
+        return
+    }
+    $mins = ([DateTime]::UtcNow - $script:LastEtaShown).TotalMinutes
+    if ($mins -ge 5) {
+        Show-EtaAndHotkeys
+    }
+}
+
+function Test-IsBack([string]$InputText) {
+    if ([string]::IsNullOrWhiteSpace($InputText)) { return $false }
+    return ($InputText.Trim() -match '^(?i)b$')
+}
+
+function Get-ConfiguredHttpPort {
+    $port = 6996
+    try { $port = [int]$script:Settings.StatsHttpPort } catch {}
+    if ($port -lt 1 -or $port -gt 65535) { $port = 6996 }
+    return $port
+}
+
+function Read-HostAllowBack([string]$Prompt) {
+    # Single Read-Host; returns $null if user typed B (back)
+    $v = Read-Host $Prompt
+    if (Test-IsBack $v) {
+        $script:WentBack = $true
+        return $null
+    }
+    return $v
+}
+
+function Pause-AfterAction {
+    if ($script:WentBack) {
+        $script:WentBack = $false
+        return
+    }
+    Read-Host 'Press Enter to return to menu'
+}
+
+
 
 function Process-Hotkeys {
     while ([Console]::KeyAvailable) {
@@ -456,74 +995,109 @@ function Process-Hotkeys {
                 if (-not $script:Paused) {
                     $script:Paused = $true
                     $script:PauseStarted = [DateTime]::UtcNow
-                    Write-Status ">>> PAUSED" 'Yellow'
+                    Write-Host '>>> PAUSED - stopping games...' -ForegroundColor Red
+                    Pause-PlayingKeepResume
                 }
             }
             'R' {
                 if ($script:Paused) {
                     if ($script:PauseStarted) {
-                        $script:PausedTime += ([DateTime]::UtcNow - $script:PauseStarted)
+                        $pauseDur = [DateTime]::UtcNow - $script:PauseStarted
+                        $script:PausedTime += $pauseDur
+                        if ($script:FarmEndTime) {
+                            $script:FarmEndTime = $script:FarmEndTime.Add($pauseDur)
+                        }
                         $script:PauseStarted = $null
                     }
                     $script:Paused = $false
-                    Write-Status ">>> RESUMED" 'Green'
+                    Write-Host '>>> RESUMED - starting games again...' -ForegroundColor Green
+                    Resume-PlayingIfNeeded
                 }
             }
             'S' {
                 $script:StopRequested = $true
                 $script:Paused = $false
-                Write-Status ">>> STOP requested - returning to menu..." 'Red'
+                Write-Host '>>> STOP - reset bot state...' -ForegroundColor Red
+                Stop-AllPlaying
             }
         }
     }
     while ($script:Paused -and -not $script:StopRequested) {
         Start-Sleep -Milliseconds 350
-        Process-Hotkeys
+        while ([Console]::KeyAvailable) {
+            $key = [Console]::ReadKey($true)
+            if ($key.Key -eq 'R') {
+                if ($script:PauseStarted) {
+                    $pauseDur = [DateTime]::UtcNow - $script:PauseStarted
+                    $script:PausedTime += $pauseDur
+                    if ($script:FarmEndTime) {
+                        $script:FarmEndTime = $script:FarmEndTime.Add($pauseDur)
+                    }
+                    $script:PauseStarted = $null
+                }
+                $script:Paused = $false
+                Write-Host '>>> RESUMED - starting games again...' -ForegroundColor Green
+                Resume-PlayingIfNeeded
+            }
+            elseif ($key.Key -eq 'S') {
+                $script:StopRequested = $true
+                $script:Paused = $false
+                Write-Host '>>> STOP - reset bot state...' -ForegroundColor Red
+                Stop-AllPlaying
+            }
+        }
     }
 }
 
 function Open-LogWriter {
     $path = Get-Path 'LogFile'
     $utf8 = New-Object System.Text.UTF8Encoding $false
-    $needHeader = -not (Test-Path $path)
+    $needHeader = -not (Test-Path -Path $path)
     $script:CsvWriter = New-Object System.IO.StreamWriter($path, $true, $utf8)
-    if ($needHeader) { $script:CsvWriter.WriteLine("timestamp,appId,action,success,message") }
+    if ($needHeader) {
+        $script:CsvWriter.WriteLine('timestamp,bot,appId,action,success,message')
+    }
 }
 
-function Write-Log($appId, $action, $success, $msg) {
+function Write-Log($botName, $appId, $action, $success, $msg) {
     if (-not $script:CsvWriter) { return }
-    $m = ($msg -replace '"','''' -replace "[\r\n]",' ')
-    if ($m.Length -gt 120) { $m = $m.Substring(0,120) }
-    $line = "{0},{1},{2},{3},""{4}""" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $appId, $action, $success, $m
+    $m = ($msg -replace '"', '''' -replace "[\r\n]", ' ')
+    if ($m.Length -gt 120) { $m = $m.Substring(0, 120) }
+    $line = '{0},{1},{2},{3},{4},"{5}"' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $botName, $appId, $action, $success, $m
     $script:CsvWriter.WriteLine($line)
     $script:CsvWriter.Flush()
 }
 
-function Scan-Library {
-    Write-Status ""
-    Write-Status "Scanning library for achievements (uses cache)..." 'Cyan'
-    Write-Status "First run can take a while. Next runs are much faster." 'DarkGray'
-
-    $all = Get-OwnedAppIds
-    Write-Status "Owned apps: $($all.Count)" 'Green'
-
+function Scan-LibraryForBot($bot) {
+    Write-Status ''
+    Write-Status ('Scanning library for bot: {0} ({1})' -f $bot.Name, $bot.SteamId64) 'Cyan'
+    $all = Get-OwnedAppIds $bot.ApiKey $bot.SteamId64
+    Write-Status ('Owned apps: {0}' -f $all.Count) 'Green'
     $blacklist = Load-IdList (Get-Path 'BlacklistFile')
     $serverside = Load-IdList (Get-Path 'ServerSideFile')
     $incomplete = New-Object System.Collections.Generic.List[string]
     $stats = @{ NoAch = 0; Full = 0; Incomplete = 0; Skipped = 0 }
+    if ($all.Count -gt 5000) {
+        Write-Status ('  Large library ({0} games). Using cache + ~2.5s Steam API pacing. First full scan can take many hours.' -f $all.Count) 'Yellow'
+    }
+    $saveEvery = 40
+    try { $saveEvery = [int]$script:Settings.ScanCacheSaveEvery } catch {}
+    if ($saveEvery -lt 10) { $saveEvery = 10 }
 
     $i = 0
     foreach ($appid in $all) {
         if ($script:StopRequested) { break }
         Process-Hotkeys
         $i++
-        if ($i % 40 -eq 0) { Write-Status "  Checked $i / $($all.Count)..." 'DarkGray' }
-
-        if ($appid -in $blacklist -or $appid -in $serverside) { $stats.Skipped++; continue }
-
-        $force = -not $script:Cache.games.ContainsKey($appid)
-        $st = Get-GameStatus $appid -Force $force
-
+        if ($i % 40 -eq 0) {
+            Write-Status ('  Checked {0} / {1}... (incomplete so far: {2})' -f $i, $all.Count, $incomplete.Count) 'DarkGray'
+        }
+        if (($i % $saveEvery) -eq 0) { Save-Cache }
+        if ($appid -in $blacklist) { $stats.Skipped++; continue }
+        $ssTag = '{0}|{1}' -f $bot.SteamId64, $appid
+        if ($ssTag -in $serverside) { $stats.Skipped++; continue }
+        # Never force-refresh entire library - rely on cache TTL inside Get-GameStatus
+        $st = Get-GameStatus $bot $appid -Force $false
         if (-not $st.Has) { $stats.NoAch++; continue }
         if ($st.Incomplete) {
             $stats.Incomplete++
@@ -532,96 +1106,116 @@ function Scan-Library {
             $stats.Full++
         }
     }
-
     Save-Cache
     $list = $incomplete.ToArray()
-    Save-IdList (Get-Path 'IncompleteListFile') $list
-
-    Write-Status ""
-    Write-Status "Scan finished:" 'Cyan'
-    Write-Status "  100% completed     : $($stats.Full)" 'Green'
-    Write-Status "  Incomplete         : $($stats.Incomplete)" 'Yellow'
-    Write-Status "  No achievements    : $($stats.NoAch)" 'DarkGray'
-    Write-Status "  Skipped            : $($stats.Skipped)" 'DarkGray'
-    Write-Status "Incomplete list saved." 'Green'
+    $incPath = Join-Path $scriptDir ('incomplete_{0}.txt' -f $bot.Name)
+    Save-IdList $incPath $list
+    Write-Status ('Scan finished for {0}:' -f $bot.Name) 'Cyan'
+    Write-Status ('  100%: {0} | Incomplete: {1} | NoAch: {2} | Skipped: {3}' -f $stats.Full, $stats.Incomplete, $stats.NoAch, $stats.Skipped)
+    $null = Generate-HtmlReport
     return $list
 }
 
-function Do-Unlock([string[]]$targets, [bool]$withPlay, [int]$playSeconds) {
-    if ($targets.Count -eq 0) {
-        Write-Status "No games to process." 'Yellow'
+function Do-UnlockForBot {
+    param(
+        $bot,
+        $targets,
+        $withPlay = $false,
+        $playSeconds = 8
+    )
+
+    # Normalize targets to string list (avoids "Argument types do not match")
+    $targetList = New-Object System.Collections.Generic.List[string]
+    foreach ($t in @($targets)) {
+        $s = [string]$t
+        if ($s -match '^\d+$') { [void]$targetList.Add($s) }
+    }
+    if ($targetList.Count -eq 0) {
+        Write-Status ('No games to process for {0}.' -f $bot.Name) 'Yellow'
         return
     }
+    $playSeconds = [int]$playSeconds
+    if ($playSeconds -lt 1) { $playSeconds = [int]$script:Settings.MinSafePlaySeconds }
+    $doPlay = $false
+    if ($withPlay -eq $true -or [string]$withPlay -match '^(1|true|yes)$') { $doPlay = $true }
 
-    $script:TotalTargets = $targets.Count
+    $script:OperationMode = 'unlock'
+    $script:TotalTargets = $targetList.Count
     $script:CurrentIndex = 0
     $script:ProcessedCount = 0
     $script:WorkSeconds = 0
+    $script:TotalEstimateSeconds = 0
     $script:ProcessStartTime = [DateTime]::UtcNow
     $script:PausedTime = [TimeSpan]::Zero
+    $script:PauseStarted = $null
     $script:StopRequested = $false
+    $script:Paused = $false
     $script:SessionSuccess = 0
     $script:SessionFailed = 0
     $script:SessionUnlocks = 0
-
+    $script:FarmEndTime = $null
+    $script:LastEtaShown = $null
     Open-LogWriter
-    Write-Status "Starting unlock on $($targets.Count) games..." 'Cyan'
-    Write-Status "Commands will be sent to bots: $($script:BotList -join ', ')" 'DarkGray'
-    if ($withPlay) { Write-Status "Play time per game: $playSeconds sec" 'DarkGray' }
-    Show-StatusLine
-
+    Write-Status ('Unlock on bot {0} - {1} games' -f $bot.Name, $targetList.Count) 'Cyan'
+    Show-EtaAndHotkeys
     try {
-        for ($i = 0; $i -lt $targets.Count; $i++) {
+        for ($i = 0; $i -lt $targetList.Count; $i++) {
             if ($script:StopRequested) { break }
             Process-Hotkeys
+            Show-EtaIfDue
             if ($script:StopRequested) { break }
-
-            $appid = $targets[$i]
+            $appid = $targetList[$i]
             $script:CurrentIndex = $i + 1
             $itemStart = [DateTime]::UtcNow
-
-            Write-Status "[$($i+1)/$($targets.Count)] AppID $appid" 'White'
-            Show-StatusLine
-
-            if ($withPlay) {
-                foreach ($bot in $script:BotList) {
-                    if (Ensure-BotOnline $bot) {
-                        $null = Invoke-AsfCommand "play $bot $appid"
-                        $script:CurrentlyPlaying = @($appid)
-                    }
-                }
-                $end = [DateTime]::UtcNow.AddSeconds($playSeconds)
-                while ([DateTime]::UtcNow -lt $end -and -not $script:StopRequested) {
+            Write-Status ('[{0}/{1}] {2} | AppID {3}' -f ($i + 1), $targetList.Count, $bot.Name, $appid) 'White'
+            if ($doPlay) {
+                $botArr = New-Object System.Collections.ArrayList
+                [void]$botArr.Add($bot)
+                Start-PlayingBots -bots $botArr -appList $appid
+                $script:FarmEndTime = [DateTime]::UtcNow.AddSeconds($playSeconds)
+                while ([DateTime]::UtcNow -lt $script:FarmEndTime -and -not $script:StopRequested) {
                     Process-Hotkeys
+                    Show-EtaIfDue
+                    if ($script:StopRequested) { break }
                     Start-Sleep -Milliseconds 300
                 }
-                Stop-AllPlaying
+                try { $null = Invoke-AsfCommand ('play {0} 0' -f $bot.Name) } catch {}
+                $script:CurrentlyPlaying = @()
+                $script:ResumePlayCommand = $null
+                $script:FarmEndTime = $null
                 Start-Sleep -Seconds 2
             }
-
             if ($script:StopRequested) { break }
-
-            $okAny = $false
-            foreach ($bot in $script:BotList) {
-                if (-not (Ensure-BotOnline $bot)) { continue }
-                $res = Invoke-AsfCommand "aset $bot $appid *"
-                Write-Log $appid "aset:$bot" $res.Success $res.Message
-                if ($res.Success) {
-                    $okAny = $true
-                    $script:SessionSuccess++
-                    $script:SessionUnlocks++
-                } else {
-                    $script:SessionFailed++
-                }
+            if (-not (Ensure-BotOnline $bot.Name)) {
+                $script:SessionFailed++
+                $script:ProcessedCount++
+                continue
             }
-            Register-Result $appid $okAny
-            if ($okAny) { Write-Status "  SUCCESS" 'Green' } else { Write-Status "  FAILED" 'Red' }
-
+            Wait-AsfCommand
+            $res = Invoke-AsfCommand ('aset {0} {1} *' -f $bot.Name, $appid)
+            Write-Log $bot.Name $appid 'aset' $res.Success $res.Message
+            if ($res.Success) {
+                $script:SessionSuccess++
+                $script:SessionUnlocks++
+                Register-Result $bot.SteamId64 $appid $true
+                Write-Status '  SUCCESS' 'Green'
+            } else {
+                $script:SessionFailed++
+                Register-Result $bot.SteamId64 $appid $false
+                Write-Status '  FAILED' 'Red'
+            }
             $script:ProcessedCount++
             $script:WorkSeconds += ([DateTime]::UtcNow - $itemStart).TotalSeconds
-
-            if ($i -lt $targets.Count - 1 -and -not $script:StopRequested) {
-                $delay = if ($withPlay) { $script:Settings.AfterPlayDelaySeconds } else { Get-Random -Minimum $script:Settings.MinDelaySeconds -Maximum ($script:Settings.MaxDelaySeconds + 0.1) }
+            if (($script:ProcessedCount % 25) -eq 0) { Save-Cache }
+            if ($i -lt $targetList.Count - 1 -and -not $script:StopRequested) {
+                $delay = if ($doPlay) {
+                    [double]$script:Settings.AfterPlayDelaySeconds
+                } else {
+                    # Safer pacing on huge unlock batches (min ~3.5s)
+                    $minD = [Math]::Max(3.5, [double]$script:Settings.MinDelaySeconds)
+                    $maxD = [Math]::Max($minD + 0.5, [double]$script:Settings.MaxDelaySeconds)
+                    Get-Random -Minimum $minD -Maximum ($maxD + 0.1)
+                }
                 $endDelay = [DateTime]::UtcNow.AddSeconds($delay)
                 while ([DateTime]::UtcNow -lt $endDelay -and -not $script:StopRequested) {
                     Process-Hotkeys
@@ -631,189 +1225,544 @@ function Do-Unlock([string[]]$targets, [bool]$withPlay, [int]$playSeconds) {
         }
     }
     finally {
+        Reset-BotState ([string]$bot.Name)
         Stop-AllPlaying
-        if ($script:CsvWriter) { $script:CsvWriter.Close(); $script:CsvWriter = $null }
+        if ($script:CsvWriter) {
+            $script:CsvWriter.Close()
+            $script:CsvWriter = $null
+        }
         Save-Cache
+        $null = Generate-HtmlReport
+        $script:OperationMode = ''
+        $script:FarmEndTime = $null
+        $script:TotalEstimateSeconds = 0
     }
-
-    Write-Status ""
-    Write-Status "=== Finished ===" 'Cyan'
-    Write-Status "Success: $($script:SessionSuccess) | Failed: $($script:SessionFailed) | Unlocks: $($script:SessionUnlocks)"
+    Write-Status ('Bot {0} done. Success: {1} | Failed: {2}' -f $bot.Name, $script:SessionSuccess, $script:SessionFailed) 'Cyan'
 }
 
-function Do-PlayFarm([string[]]$targets, [int]$playSeconds, [bool]$chunked) {
-    if ($targets.Count -eq 0) { Write-Status "No games." 'Yellow'; return }
+function Do-PlayFarmForBots {
+    param(
+        $Targets,
+        $PlaySeconds = 8,
+        $Chunked = $false,
+        $Bots
+    )
 
-    $script:TotalTargets = $targets.Count
+    # --- normalize inputs (no strict types = no "Argument types do not match") ---
+    $targetList = New-Object System.Collections.Generic.List[string]
+    foreach ($t in @($Targets)) {
+        $s = [string]$t
+        if ($s -match '^\d+$') { [void]$targetList.Add($s) }
+    }
+    $botList = New-Object System.Collections.ArrayList
+    foreach ($b in @($Bots)) {
+        if ($null -eq $b) { continue }
+        if (-not [string]::IsNullOrWhiteSpace([string]$b.Name)) {
+            [void]$botList.Add($b)
+        }
+    }
+    $PlaySeconds = [int]$PlaySeconds
+    if ($PlaySeconds -lt 1) { $PlaySeconds = [int]$script:Settings.MinSafePlaySeconds }
+    $isChunked = $false
+    if ($Chunked -eq $true -or [string]$Chunked -eq '1' -or [string]$Chunked -match '^(true|yes)$') {
+        $isChunked = $true
+    }
+
+    if ($targetList.Count -eq 0) {
+        Write-Status 'No games to farm.' 'Yellow'
+        return
+    }
+    if ($botList.Count -eq 0) {
+        Write-Status 'No valid bots selected for farming.' 'Yellow'
+        return
+    }
+
+    $script:TotalTargets = $targetList.Count
+    $script:CurrentIndex = 0
     $script:ProcessStartTime = [DateTime]::UtcNow
     $script:PausedTime = [TimeSpan]::Zero
+    $script:PauseStarted = $null
     $script:StopRequested = $false
+    $script:Paused = $false
     $script:ProcessedCount = 0
     $script:WorkSeconds = 0
+    $script:FarmPlaySeconds = $PlaySeconds
+    $script:FarmChunkSize = [Math]::Max(1, [int]$script:Settings.LibraryFarmBatchSize)
+    $script:FarmChunkPause = [int]$script:Settings.LibraryFarmChunkPause
+    $script:FarmEndTime = $null
+    $script:LastEtaShown = $null
 
-    Write-Status "Play/Farm mode. Duration: $playSeconds sec" 'Magenta'
-    Write-Status "Bots: $($script:BotList -join ', ')" 'DarkGray'
-    Show-StatusLine
+    # Whole-operation ETA estimate
+    if ($isChunked) {
+        $script:OperationMode = 'farm_chunk'
+        $size = $script:FarmChunkSize
+        $numChunks = [int][Math]::Ceiling($targetList.Count / [double]$size)
+        $script:TotalEstimateSeconds = ($numChunks * $PlaySeconds) + ([Math]::Max(0, $numChunks - 1) * $script:FarmChunkPause)
+    } else {
+        $script:OperationMode = 'farm_single'
+        $script:TotalEstimateSeconds = $PlaySeconds
+    }
+
+    $botNames = ($botList | ForEach-Object { $_.Name }) -join ', '
+    Write-Status ('Play/Farm | Duration: {0} sec/chunk | Bots: {1} | Games: {2}' -f `
+        $PlaySeconds, $botNames, $targetList.Count) 'Magenta'
+    Show-EtaAndHotkeys
 
     try {
-        if ($chunked) {
-            $size = $script:Settings.LibraryFarmBatchSize
-            for ($c = 0; $c -lt $targets.Count; $c += $size) {
+        if ($isChunked) {
+            $size = $script:FarmChunkSize
+            for ($c = 0; $c -lt $targetList.Count; $c += $size) {
                 if ($script:StopRequested) { break }
                 Process-Hotkeys
-                $chunk = $targets[$c..([Math]::Min($c + $size - 1, $targets.Count - 1))]
-                $list = $chunk -join ','
-                $script:CurrentIndex = $c + $chunk.Count
-                Write-Status "Chunk: $list" 'Magenta'
-                Show-StatusLine
-
-                foreach ($bot in $script:BotList) {
-                    if (Ensure-BotOnline $bot) {
-                        $null = Invoke-AsfCommand "play $bot $list"
-                        $script:CurrentlyPlaying = $chunk
-                    }
-                }
-
-                $end = [DateTime]::UtcNow.AddSeconds($playSeconds)
+                Show-EtaIfDue
+                if ($script:StopRequested) { break }
+                $endIdx = [Math]::Min($c + $size - 1, $targetList.Count - 1)
+                $chunk = New-Object System.Collections.Generic.List[string]
+                for ($j = $c; $j -le $endIdx; $j++) { [void]$chunk.Add($targetList[$j]) }
+                $list = ($chunk -join ',')
+                $script:CurrentIndex = $c
+                Write-Status ('Chunk [{0}-{1}/{2}]: {3}' -f ($c + 1), ($endIdx + 1), $targetList.Count, $list) 'Magenta'
+                Start-PlayingBots -bots $botList -appList $list
+                $script:FarmEndTime = [DateTime]::UtcNow.AddSeconds($PlaySeconds)
                 $w0 = [DateTime]::UtcNow
-                while ([DateTime]::UtcNow -lt $end -and -not $script:StopRequested) {
+                while ([DateTime]::UtcNow -lt $script:FarmEndTime -and -not $script:StopRequested) {
                     Process-Hotkeys
+                    Show-EtaIfDue
+                    if ($script:StopRequested) { break }
                     Start-Sleep -Seconds 1
                 }
                 $script:WorkSeconds += ([DateTime]::UtcNow - $w0).TotalSeconds
-                $script:ProcessedCount += $chunk.Count
-                Stop-AllPlaying
-
-                if ($c + $size -lt $targets.Count -and -not $script:StopRequested) {
-                    Write-Status "Pause between chunks $($script:Settings.LibraryFarmChunkPause)s..." 'Yellow'
-                    $pe = [DateTime]::UtcNow.AddSeconds($script:Settings.LibraryFarmChunkPause)
+                $script:ProcessedCount = $endIdx + 1
+                $script:CurrentIndex = $endIdx + 1
+                foreach ($bot in $botList) {
+                    try { $null = Invoke-AsfCommand ('play {0} 0' -f $bot.Name) } catch {}
+                }
+                $script:CurrentlyPlaying = @()
+                $script:ResumePlayCommand = $null
+                $script:FarmEndTime = $null
+                if ($c + $size -lt $targetList.Count -and -not $script:StopRequested) {
+                    Write-Status ('Pause between chunks {0}s...' -f $script:FarmChunkPause) 'Yellow'
+                    $pe = [DateTime]::UtcNow.AddSeconds($script:FarmChunkPause)
                     while ([DateTime]::UtcNow -lt $pe -and -not $script:StopRequested) {
                         Process-Hotkeys
+                        Show-EtaIfDue
                         Start-Sleep -Milliseconds 400
                     }
                 }
             }
-        }
-        else {
-            $list = ($targets | Select-Object -First $script:Settings.MaxConcurrentPlay) -join ','
-            Write-Status "Playing: $list" 'Magenta'
-            foreach ($bot in $script:BotList) {
-                if (Ensure-BotOnline $bot) {
-                    $null = Invoke-AsfCommand "play $bot $list"
-                    $script:CurrentlyPlaying = $targets
-                }
-            }
-            $end = [DateTime]::UtcNow.AddSeconds($playSeconds)
-            while ([DateTime]::UtcNow -lt $end -and -not $script:StopRequested) {
+        } else {
+            $maxConc = [Math]::Max(1, [int]$script:Settings.MaxConcurrentPlay)
+            $take = [Math]::Min($maxConc, $targetList.Count)
+            $parts = New-Object System.Collections.Generic.List[string]
+            for ($j = 0; $j -lt $take; $j++) { [void]$parts.Add($targetList[$j]) }
+            $list = ($parts -join ',')
+            Write-Status ('Playing: {0}' -f $list) 'Magenta'
+            Start-PlayingBots -bots $botList -appList $list
+            $script:FarmEndTime = [DateTime]::UtcNow.AddSeconds($PlaySeconds)
+            $w0 = [DateTime]::UtcNow
+            while ([DateTime]::UtcNow -lt $script:FarmEndTime -and -not $script:StopRequested) {
                 Process-Hotkeys
+                Show-EtaIfDue
+                if ($script:StopRequested) { break }
                 Start-Sleep -Seconds 1
             }
-            Stop-AllPlaying
+            $script:ProcessedCount = $targetList.Count
+            $script:CurrentIndex = $targetList.Count
         }
     }
     finally {
+        # Full reset - clears empty "()" non-Steam status
+        foreach ($bot in $botList) {
+            Reset-BotState ([string]$bot.Name)
+        }
         Stop-AllPlaying
+        $script:OperationMode = ''
+        $script:FarmEndTime = $null
+        $script:TotalEstimateSeconds = 0
+        $script:ResumePlayCommand = $null
+        $script:ResumePlayBots = $null
     }
-    Write-Status "Play/Farm finished." 'Green'
+    Write-Status 'Play/Farm finished. Bot reset done.' 'Green'
 }
 
 function Get-SteamInventory([string]$SteamId, [string]$AppId) {
+    # Steam community items (cards/backgrounds/emotes) use context 6
+    # Full pagination via last_assetid / start_assetid (needed for 2k+ / 10k+ inventories)
+    $context = if ($AppId -eq '753') { '6' } else { '2' }
+
+    $headers = @{
+        'User-Agent'       = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36'
+        'Accept'           = 'application/json, text/javascript, */*; q=0.01'
+        'Accept-Language'  = 'en-US,en;q=0.9'
+        'Referer'          = ('https://steamcommunity.com/profiles/{0}/inventory' -f $SteamId)
+        'Origin'           = 'https://steamcommunity.com'
+        'X-Requested-With' = 'XMLHttpRequest'
+    }
+
+    $allAssets = New-Object System.Collections.Generic.List[object]
+    $descMap = @{}
+    $startAssetId = $null
+    $page = 0
+    $maxPages = 50   # safety: 50 * 2000 = 100k assets
+
+    while ($page -lt $maxPages) {
+        $page++
+        $url = 'https://steamcommunity.com/inventory/{0}/{1}/{2}?l=english&count=2000' -f $SteamId, $AppId, $context
+        if (-not [string]::IsNullOrWhiteSpace($startAssetId)) {
+            $url = $url + ('&start_assetid={0}' -f $startAssetId)
+        }
+
+        $json = $null
+        $ok = $false
+        for ($attempt = 1; $attempt -le 3; $attempt++) {
+            try {
+                $resp = Invoke-WebRequest -Uri $url -Headers $headers -UseBasicParsing -TimeoutSec 40
+                $json = $resp.Content | ConvertFrom-Json
+                if ($json -and ($json.success -eq $true -or $json.success -eq 1 -or $json.assets -or $json.rgInventory)) {
+                    $ok = $true
+                    break
+                }
+            } catch {
+                if ($attempt -lt 3) { Start-Sleep -Seconds (2 * $attempt) }
+            }
+        }
+
+        if (-not $ok -or $null -eq $json) {
+            if ($page -eq 1) {
+                # Fallback once: smaller count, then legacy endpoint
+                try {
+                    $url75 = 'https://steamcommunity.com/inventory/{0}/{1}/{2}?l=english&count=75' -f $SteamId, $AppId, $context
+                    $resp = Invoke-WebRequest -Uri $url75 -Headers $headers -UseBasicParsing -TimeoutSec 40
+                    $json = $resp.Content | ConvertFrom-Json
+                    $ok = $true
+                } catch {}
+            }
+            if (-not $ok -or $null -eq $json) {
+                if ($page -eq 1) {
+                    throw 'Inventory request failed (private inventory or Steam error).'
+                }
+                break
+            }
+        }
+
+        # Modern format
+        if ($json.descriptions) {
+            foreach ($d in @($json.descriptions)) {
+                $k = '{0}_{1}' -f $d.classid, $d.instanceid
+                $descMap[$k] = $d
+            }
+        }
+        if ($json.assets) {
+            foreach ($a in @($json.assets)) {
+                [void]$allAssets.Add($a)
+            }
+        }
+
+        # Legacy format (single page usually)
+        if ($json.rgDescriptions -or $json.rgInventory) {
+            $converted = Convert-LegacyInventory $json
+            if ($converted._descMap) {
+                foreach ($k in $converted._descMap.Keys) { $descMap[$k] = $converted._descMap[$k] }
+            }
+            if ($converted.assets) {
+                foreach ($a in @($converted.assets)) { [void]$allAssets.Add($a) }
+            }
+            break
+        }
+
+        $more = $false
+        try {
+            if ($json.more_items -eq 1 -or $json.more_items -eq $true) { $more = $true }
+        } catch {}
+        $lastId = $null
+        try { if ($json.last_assetid) { $lastId = [string]$json.last_assetid } } catch {}
+
+        if ($more -and -not [string]::IsNullOrWhiteSpace($lastId)) {
+            $startAssetId = $lastId
+            Write-Status ('  Inventory page {0}: {1} assets so far...' -f $page, $allAssets.Count) 'DarkGray'
+            Start-Sleep -Seconds (Get-Random -Minimum 1.2 -Maximum 2.5)
+            continue
+        }
+        break
+    }
+
+    return @{
+        success        = $true
+        assets         = $allAssets.ToArray()
+        descriptions   = @($descMap.Values)
+        _descMap       = $descMap
+        total_inventory_count = $allAssets.Count
+    }
+}
+
+function Convert-LegacyInventory($legacy) {
+    $descriptions = @{}
+    $assets = @()
+    if ($legacy.rgDescriptions) {
+        foreach ($prop in $legacy.rgDescriptions.PSObject.Properties) {
+            $d = $prop.Value
+            $key = '{0}_{1}' -f $d.classid, $d.instanceid
+            $descriptions[$key] = $d
+        }
+    }
+    if ($legacy.rgInventory) {
+        foreach ($prop in $legacy.rgInventory.PSObject.Properties) {
+            $a = $prop.Value
+            $assets += [pscustomobject]@{ classid = $a.classid; instanceid = $a.instanceid; amount = $a.amount }
+        }
+    }
+    return @{ success = $true; descriptions = @($descriptions.Values); assets = $assets; _descMap = $descriptions }
+}
+
+function Parse-SteamPriceValue([string]$rawPrice) {
+    # Handles ALL Steam market price formats for every currency:
+    # example Steam price formats across currencies
+    if ([string]::IsNullOrWhiteSpace($rawPrice)) { return $null }
+
+    # Keep digits, separators, apostrophe (sometimes used as thousands sep)
+    $s = [string]$rawPrice
+    $s = $s -replace '[^\d.,\s'']', ''
+    $s = $s.Trim()
+    if ([string]::IsNullOrWhiteSpace($s)) { return $null }
+
+    # Normalize spaces/apostrophes as thousands separators -> remove them
+    $s = $s -replace '[\s'']', ''
+
+    $hasDot = $s.Contains('.')
+    $hasComma = $s.Contains(',')
+
+    if ($hasDot -and $hasComma) {
+        # Last separator is the decimal; the other is thousands
+        $lastDot = $s.LastIndexOf('.')
+        $lastComma = $s.LastIndexOf(',')
+        if ($lastComma -gt $lastDot) {
+            # European: 1.234,56
+            $s = $s.Replace('.', '').Replace(',', '.')
+        } else {
+            # US with weird comma thousands: 1,234.56
+            $s = $s.Replace(',', '')
+        }
+    }
+    elseif ($hasComma -and -not $hasDot) {
+        # Only comma: decimal if 1-2 digits after, else thousands
+        if ($s -match ',(\d{1,2})$') {
+            $s = $s.Replace(',', '.')
+        } else {
+            $s = $s.Replace(',', '')
+        }
+    }
+    elseif ($hasDot -and -not $hasComma) {
+        # Only dot: decimal if 1-2 digits after last dot, else thousands (IDR/VND/CLP style)
+        if ($s -match '\.(\d{3})$' -and $s.Split('.').Count -gt 2) {
+            # multiple dots -> thousands: 1.000.000
+            $s = $s.Replace('.', '')
+        }
+        elseif ($s -match '\.(\d{3})$' -and $s -notmatch '\.\d{1,2}$') {
+            # single group of exactly 3 digits after dot, no shorter decimal -> thousands
+            # BUT "0.030" could be decimal; Steam usually uses 2 decimal places for fractional
+            # Heuristic: if integer part is short and value looks like price with 3-decimal, keep as decimal
+            $parts = $s.Split('.')
+            if ($parts.Count -eq 2 -and $parts[1].Length -eq 3 -and $parts[0].Length -ge 2) {
+                $s = $s.Replace('.', '')
+            }
+        }
+        # else leave as decimal (0.03, 1.5)
+    }
+
+    $val = 0.0
+    if (-not [double]::TryParse($s, [System.Globalization.NumberStyles]::Any, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$val)) {
+        return $null
+    }
+    return $val
+}
+
+function Format-MarketPrice([string]$rawPrice, [string]$currencyId, [string]$currencyName) {
+    if ([string]::IsNullOrWhiteSpace($rawPrice)) { return 'N/A' }
+    $val = Parse-SteamPriceValue $rawPrice
+    if ($null -eq $val) {
+        # Could not parse - still show raw Steam string so user sees something
+        return ('{0} ({1})' -f $rawPrice.Trim(), $currencyName)
+    }
+    $min = $null
+    if ($MinListingPrice.ContainsKey([string]$currencyId)) { $min = $MinListingPrice[[string]$currencyId] }
+    # Short currency code for display (first word before space/paren)
+    $short = $currencyName
+    if ($currencyName -match '^([A-Z]{3})\b') { $short = $Matches[1] }
+    if ($null -ne $min -and $val -lt $min) {
+        return ('{0:N2} {1} (below min ~{2})' -f $val, $short, $min)
+    }
+    return ('{0:N2} {1}' -f $val, $short)
+}
+
+# Session cache: key = "appId|currencyId|hashName" -> price string
+$script:MarketPriceCache = @{}
+
+function Invoke-SteamPriceOverview([string]$AppId, [string]$MarketHashName, [int]$CurrencyId) {
+    # Real Steam market price for the given wallet currency (no conversion, no long rate-limit waits).
     $headers = @{
         'User-Agent'      = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36'
         'Accept'          = 'application/json, text/javascript, */*; q=0.01'
         'Accept-Language' = 'en-US,en;q=0.9'
-        'Referer'         = "https://steamcommunity.com/profiles/$SteamId/inventory"
-        'Origin'          = 'https://steamcommunity.com'
-        'X-Requested-With'= 'XMLHttpRequest'
+        'Referer'         = 'https://steamcommunity.com/market/'
     }
+    $q = [uri]::EscapeDataString($MarketHashName)
+    $url = 'https://steamcommunity.com/market/priceoverview/?appid={0}&currency={1}&market_hash_name={2}' -f $AppId, $CurrencyId, $q
 
-    # Method 1 - modern endpoint
-    $urls = @(
-        "https://steamcommunity.com/inventory/$SteamId/$AppId/2?l=english&count=2000",
-        "https://steamcommunity.com/inventory/$SteamId/$AppId/2?l=english&count=75",
-        "https://steamcommunity.com/profiles/$SteamId/inventory/json/$AppId/2/?l=english"
-    )
-
-    $lastError = $null
-    foreach ($url in $urls) {
+    for ($attempt = 1; $attempt -le 2; $attempt++) {
+        if ($script:StopRequested) { return $null }
         try {
-            $resp = Invoke-WebRequest -Uri $url -Headers $headers -UseBasicParsing -TimeoutSec 25
-            $json = $resp.Content | ConvertFrom-Json
-
-            # modern format
-            if ($json.success -eq $true -or $json.success -eq 1) {
-                return $json
-            }
-            # legacy format
-            if ($json.rgInventory -or $json.rgDescriptions) {
-                return $json
-            }
+            $resp = Invoke-WebRequest -Uri $url -Headers $headers -UseBasicParsing -TimeoutSec 20
+            $j = $resp.Content | ConvertFrom-Json
+            if ($null -eq $j) { return $null }
+            $median = $null
+            $lowest = $null
+            try { if ($j.PSObject.Properties.Name -contains 'median_price' -and $j.median_price) { $median = [string]$j.median_price } } catch {}
+            try { if ($j.PSObject.Properties.Name -contains 'lowest_price' -and $j.lowest_price) { $lowest = [string]$j.lowest_price } } catch {}
+            if (-not [string]::IsNullOrWhiteSpace($median)) { return $median }
+            if (-not [string]::IsNullOrWhiteSpace($lowest)) { return $lowest }
+            return $null
         } catch {
-            $lastError = $_.Exception.Message
+            $msg = [string]$_.Exception.Message
+            if ($msg -match '429|Too Many') {
+                # Soft backoff 30-60s then one retry (not multi-minute lock)
+                $wait = Get-Random -Minimum 30 -Maximum 61
+                Write-Status ('  Steam busy (429). Soft wait {0}s, then retry. [S]=Stop' -f $wait) 'Yellow'
+                Start-SleepInterruptible -Seconds $wait
+                if ($script:StopRequested) { return $null }
+            } elseif ($attempt -eq 1) {
+                Start-Sleep -Seconds 3
+            }
         }
-        Start-Sleep -Milliseconds 800
     }
-
-    throw "All inventory endpoints failed. Last error: $lastError"
+    return $null
 }
 
-function Convert-LegacyInventory($legacy) {
-    # Convert old rgInventory format to modern-like structure
-    $descriptions = @{}
-    $assets = @()
+function Get-MarketPriceRaw([string]$AppId, [string]$MarketHashName, [int]$CurrencyId) {
+    # ONLY real Steam prices for the requested currency - no USD conversion.
+    # USD column is fetched separately with CurrencyId=1.
+    if ([string]::IsNullOrWhiteSpace($MarketHashName)) { return $null }
+    $curKey = [string]$CurrencyId
+    $cacheKey = '{0}|{1}|{2}' -f $AppId, $curKey, $MarketHashName
+    if ($script:MarketPriceCache.ContainsKey($cacheKey)) {
+        return $script:MarketPriceCache[$cacheKey]
+    }
 
-    if ($legacy.rgDescriptions) {
-        foreach ($prop in $legacy.rgDescriptions.PSObject.Properties) {
-            $d = $prop.Value
-            $key = "$($d.classid)_$($d.instanceid)"
-            $descriptions[$key] = $d
+    $raw = Invoke-SteamPriceOverview -AppId $AppId -MarketHashName $MarketHashName -CurrencyId $CurrencyId
+    if (-not [string]::IsNullOrWhiteSpace($raw)) {
+        $script:MarketPriceCache[$cacheKey] = $raw
+        return $raw
+    }
+    return $null
+}
+
+function Get-SteamItemCategory($desc) {
+    # Returns one of: Card, FoilCard, Booster, Gem, Background, Emoticon, Other
+    $type = ''
+    if ($desc.type) { $type = [string]$desc.type }
+    $name = ''
+    if ($desc.market_hash_name) { $name = [string]$desc.market_hash_name }
+    elseif ($desc.name) { $name = [string]$desc.name }
+
+    $typeLower = $type.ToLowerInvariant()
+    $nameLower = $name.ToLowerInvariant()
+
+    $isFoil = ($typeLower -match 'foil' -or $nameLower -match '\(foil\)')
+    $isCard = ($typeLower -match 'trading card' -or $typeLower -match 'foil trading card')
+    $isBooster = ($typeLower -match 'booster' -or $nameLower -match 'booster pack')
+    $isGem = ($typeLower -match 'gem' -or $nameLower -match '\bgem\b' -or $nameLower -match 'sack of gems')
+    $isBg = ($typeLower -match 'profile background' -or $typeLower -eq 'background' -or $typeLower -match 'background')
+    $isEmote = ($typeLower -match 'emoticon' -or $typeLower -match 'smiley' -or $typeLower -match 'sticker')
+
+    if ($desc.tags) {
+        foreach ($t in $desc.tags) {
+            $combined = ''
+            try { $combined += [string]$t.category + ' ' } catch {}
+            try { $combined += [string]$t.internal_name + ' ' } catch {}
+            try { $combined += [string]$t.localized_tag_name + ' ' } catch {}
+            $combined = $combined.ToLowerInvariant()
+            if ($combined -match 'foil') { $isFoil = $true }
+            if ($combined -match 'card') { $isCard = $true }
+            if ($combined -match 'booster') { $isBooster = $true }
+            if ($combined -match 'gem') { $isGem = $true }
+            if ($combined -match 'background') { $isBg = $true }
+            if ($combined -match 'emoticon' -or $combined -match 'smiley') { $isEmote = $true }
         }
     }
 
-    if ($legacy.rgInventory) {
-        foreach ($prop in $legacy.rgInventory.PSObject.Properties) {
-            $a = $prop.Value
-            $assets += [pscustomobject]@{
-                classid    = $a.classid
-                instanceid = $a.instanceid
-                amount     = $a.amount
-            }
-        }
-    }
+    if ($isBooster) { return 'Booster' }
+    if ($isCard -and $isFoil) { return 'FoilCard' }
+    if ($isCard) { return 'Card' }
+    if ($isGem) { return 'Gem' }
+    if ($isBg) { return 'Background' }
+    if ($isEmote) { return 'Emoticon' }
+    return 'Other'
+}
 
-    return @{
-        success      = $true
-        descriptions = @($descriptions.Values)
-        assets       = $assets
-        _isLegacy    = $true
-        _descMap     = $descriptions
+function Test-SteamFilterMatch([string]$category, [string]$filter) {
+    # filter values:
+    # All | CardsAll | CardsNoFoil | FoilOnly | Boosters | Gems | Trash | Backgrounds | Emoticons | OtherOnly
+    switch ($filter) {
+        'All'         { return $true }
+        'CardsAll'    { return ($category -eq 'Card' -or $category -eq 'FoilCard' -or $category -eq 'Booster') }
+        'CardsNoFoil' { return ($category -eq 'Card') }
+        'FoilOnly'    { return ($category -eq 'FoilCard') }
+        'Boosters'    { return ($category -eq 'Booster') }
+        'Gems'        { return ($category -eq 'Gem') }
+        'Trash'       { return ($category -eq 'Background' -or $category -eq 'Emoticon' -or $category -eq 'Other') }
+        'Backgrounds' { return ($category -eq 'Background') }
+        'Emoticons'   { return ($category -eq 'Emoticon') }
+        'OtherOnly'   { return ($category -eq 'Other') }
+        default       { return $true }
     }
 }
 
 function Do-InventorySnapshot {
-    Write-Status ""
-    Write-Status "=== Inventory Snapshot (Steam Market) ===" 'Cyan'
-    Write-Status "Inventory must be PUBLIC." 'Yellow'
-    Write-Status "If you still get 400 - try again later (Steam rate limit) or check profile privacy." 'DarkGray'
-    Write-Status ""
+    $bot = Get-ActiveBot
+    if ($null -eq $bot) {
+        Write-Status 'No active bot. Add/switch a bot in menu 7.' 'Yellow'
+        return
+    }
+
+    $script:MarketPriceCache = @{}
+
+    Write-Status ''
+    Write-Status ('=== Inventory Snapshot for {0} ===' -f $bot.Name) 'Cyan'
+    Write-Status 'Only marketable items are priced. Non-marketable items are skipped.' 'DarkGray'
+    Write-Status 'If a game has no items (or inventory is private) you will see a notification.' 'DarkGray'
+    Write-Status 'Market median can be lower than min listing price - this is normal.' 'DarkGray'
+    Write-Status 'Prices: real Steam market price in the currency you select only (1 request per unique item).' 'DarkGray'
+    Write-Status ''
 
     $games = @(
-        @{ Id = '730';   Name = 'CS2' }
-        @{ Id = '570';   Name = 'Dota 2' }
-        @{ Id = '440';   Name = 'TF2' }
-        @{ Id = '252490'; Name = 'Rust' }
-        @{ Id = '578080'; Name = 'PUBG' }
-        @{ Id = '271590'; Name = 'GTA V' }
-        @{ Id = '359550'; Name = 'Rainbow Six Siege' }
-        @{ Id = '304930'; Name = 'Unturned' }
+        @{ Id = '753';    Name = 'Steam' }
+        @{ Id = '250820';  Name = 'SteamVR' }
+        @{ Id = '730';    Name = 'Counter-Strike 2' }
+        @{ Id = '570';    Name = 'Dota 2' }
+        @{ Id = '440';    Name = 'Team Fortress 2' }
+        @{ Id = '583950';  Name = 'Artifact' }
+        @{ Id = '252490';  Name = 'Rust' }
+        @{ Id = '578080';  Name = 'PUBG: Battlegrounds' }
+        @{ Id = '322330';  Name = "Don't Starve Together" }
+        @{ Id = '304930';  Name = 'Unturned' }
+        @{ Id = '238960';  Name = 'Path of Exile' }
+        @{ Id = '274940';  Name = 'Depth' }
+        @{ Id = '270880';  Name = 'American Truck Simulator' }
+        @{ Id = '227300';  Name = 'Euro Truck Simulator 2' }
+        @{ Id = '1203220'; Name = 'Naraka: Bladepoint' }
     )
 
-    Write-Status "Choose category:" 'White'
-    Write-Status "  0. All popular games below"
+    Write-Status 'Choose category:' 'White'
+    Write-Status '  0. All games below'
     for ($i = 0; $i -lt $games.Count; $i++) {
-        Write-Status ("  {0}. {1} ({2})" -f ($i + 1), $games[$i].Name, $games[$i].Id)
+        Write-Status ('  {0}. {1}' -f ($i + 1), $games[$i].Name)
     }
-    $sel = Read-Host "Number"
+    Write-Status '  B. Back to main menu' 'DarkGray'
+    $sel = Read-Host 'Number (or B to go back)'
+    if (Test-IsBack $sel) {
+        Write-Status 'Back.' 'Yellow'
+        $script:WentBack = $true
+        return
+    }
     $selected = @()
     if ($sel -eq '0' -or [string]::IsNullOrWhiteSpace($sel)) {
         $selected = $games
@@ -822,56 +1771,134 @@ function Do-InventorySnapshot {
         if ([int]::TryParse($sel, [ref]$idx) -and $idx -ge 1 -and $idx -le $games.Count) {
             $selected = @($games[$idx - 1])
         } else {
-            Write-Status "Invalid choice." 'Red'
+            Write-Status 'Invalid. Back.' 'Yellow'
             return
         }
     }
 
-    Write-Status ""
-    Write-Status "Steam Wallet currencies:" 'Cyan'
+    # Steam (753) filter options
+    $steamFilter = 'All'
+    $hasSteam = $false
+    foreach ($g in $selected) { if ($g.Id -eq '753') { $hasSteam = $true; break } }
+    if ($hasSteam) {
+        Write-Status ''
+        Write-Status 'Steam inventory filter (appid 753):' 'Cyan'
+        Write-Status '  0. All items'
+        Write-Status '  1. Trading cards (+ foil, booster packs)'
+        Write-Status '  2. Trading cards (no foil no booster packs)'
+        Write-Status '  3. Foil cards'
+        Write-Status '  4. Booster pack'
+        Write-Status '  5. Gems'
+        Write-Status '  6. Backgrounds, smiles and other trash'
+        Write-Status '  7. Profile backgrounds'
+        Write-Status '  8. Emoticons'
+        Write-Status '  9. Other (not backgrounds and not emoticons)'
+        Write-Status '  B. Back to main menu' 'DarkGray'
+        $fSel = (Read-Host 'Filter number (or B to go back)').Trim()
+        if (Test-IsBack $fSel) {
+            Write-Status 'Back.' 'Yellow'
+            $script:WentBack = $true
+            return
+        }
+        switch ($fSel) {
+            '1' { $steamFilter = 'CardsAll' }
+            '2' { $steamFilter = 'CardsNoFoil' }
+            '3' { $steamFilter = 'FoilOnly' }
+            '4' { $steamFilter = 'Boosters' }
+            '5' { $steamFilter = 'Gems' }
+            '6' { $steamFilter = 'Trash' }
+            '7' { $steamFilter = 'Backgrounds' }
+            '8' { $steamFilter = 'Emoticons' }
+            '9' { $steamFilter = 'OtherOnly' }
+            default { $steamFilter = 'All' }
+        }
+        Write-Status ('Steam filter set to: {0}' -f $steamFilter) 'Green'
+    }
+
+    Write-Status ''
+    Write-Status 'Currencies:' 'Cyan'
     $CurrencyNames.GetEnumerator() | ForEach-Object {
-        Write-Status ("  {0,2} = {1}" -f $_.Key, $_.Value) 'DarkGray'
+        Write-Status ('  {0,2} = {1}' -f $_.Key, $_.Value) 'DarkGray'
     }
-
-    Write-Status ""
-    $curInput = Read-Host "Enter currency ID (default 1 = USD)"
+    Write-Status '  B. Back to main menu' 'DarkGray'
+    $curInput = Read-Host 'Currency ID (default 1 = USD, or B to go back)'
+    if (Test-IsBack $curInput) {
+        Write-Status 'Back.' 'Yellow'
+        $script:WentBack = $true
+        return
+    }
     $currencyId = 1
-    if (-not [int]::TryParse($curInput, [ref]$currencyId)) { $currencyId = 1 }
-
+    if (-not [string]::IsNullOrWhiteSpace($curInput) -and -not [int]::TryParse($curInput, [ref]$currencyId)) { $currencyId = 1 }
     $currencyKey = [string]$currencyId
-    $currencyName = if ($CurrencyNames.Contains($currencyKey)) {
-        $CurrencyNames[$currencyKey]
-    } else {
-        "Currency$currencyId"
-    }
+    $currencyName = if ($CurrencyNames.Contains($currencyKey)) { $CurrencyNames[$currencyKey] } else { ('Currency{0}' -f $currencyId) }
 
     $dir = Get-Path 'InventorySnapshotDir'
-    if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir | Out-Null }
-    $file = Join-Path $dir ("snapshot_{0:yyyyMMdd_HHmmss}.txt" -f (Get-Date))
+    if (-not (Test-Path -Path $dir)) {
+        New-Item -ItemType Directory -Path $dir | Out-Null
+    }
+
+    # Build filename: category_date  e.g. dota2_20261206, steam_allCards_20261206, steam_20261206
+    function Get-SafeFileSlug([string]$s) {
+        $s = $s.ToLowerInvariant()
+        $s = $s -replace '[^a-z0-9]+', '_'
+        $s = $s.Trim('_')
+        if ([string]::IsNullOrWhiteSpace($s)) { $s = 'items' }
+        if ($s.Length -gt 40) { $s = $s.Substring(0, 40) }
+        return $s
+    }
+    $filterSlugMap = @{
+        'All'         = ''
+        'CardsAll'    = 'allCards'
+        'CardsNoFoil' = 'cards'
+        'FoilOnly'    = 'foilCards'
+        'Boosters'    = 'boosters'
+        'Gems'        = 'gems'
+        'Trash'       = 'trash'
+        'Backgrounds' = 'backgrounds'
+        'Emoticons'   = 'emoticons'
+        'OtherOnly'   = 'other'
+    }
+    $datePart = Get-Date -Format 'yyyyMMdd_HHmmss'
+    $nameParts = New-Object System.Collections.Generic.List[string]
+    if ($selected.Count -eq 1) {
+        [void]$nameParts.Add((Get-SafeFileSlug $selected[0].Name))
+        if ($selected[0].Id -eq '753') {
+            $fs = $filterSlugMap[$steamFilter]
+            if ($fs) { [void]$nameParts.Add($fs) }
+        }
+    } elseif ($selected.Count -eq $games.Count) {
+        [void]$nameParts.Add('all_games')
+    } else {
+        [void]$nameParts.Add(('games{0}' -f $selected.Count))
+    }
+    $fileName = ('{0}_{1}.txt' -f ($nameParts -join '_'), $datePart)
+    $file = Join-Path $dir $fileName
 
     $lines = New-Object System.Collections.Generic.List[string]
-    $lines.Add("Inventory Snapshot - $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')")
-    $lines.Add("SteamID: $($script:Settings.SteamId64)")
-    $lines.Add("Currency: $currencyName + USD")
-    $lines.Add("")
+    $lines.Add(('Inventory Snapshot - {0}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')))
+    $lines.Add(('Bot: {0} | SteamID: {1}' -f $bot.Name, $bot.SteamId64))
+    $lines.Add(('Currency: {0}' -f $currencyName))
+    $lines.Add(('Games: {0}' -f (($selected | ForEach-Object { $_.Name }) -join ', ')))
+    if ($hasSteam) {
+        $lines.Add(('Steam filter: {0}' -f $steamFilter))
+    }
+    $lines.Add('Note: only marketable items are shown. One Steam price request per unique item.')
+    $lines.Add('')
 
     $totalUser = 0.0
-    $totalUsd  = 0.0
     $itemCount = 0
 
     foreach ($g in $selected) {
         if ($script:StopRequested) { break }
-        Write-Status "Loading inventory for $($g.Name)..." 'Cyan'
+        Write-Status ('Loading {0}...' -f $g.Name) 'Cyan'
         try {
-            $inv = Get-SteamInventory -SteamId $script:Settings.SteamId64 -AppId $g.Id
-
-            # Normalize legacy format
-            if ($inv.rgInventory -or $inv.rgDescriptions) {
-                $inv = Convert-LegacyInventory $inv
-            }
-
+            $inv = Get-SteamInventory $bot.SteamId64 $g.Id
+            if ($inv.rgInventory -or $inv.rgDescriptions) { $inv = Convert-LegacyInventory $inv }
             if (-not $inv -or -not $inv.success) {
-                Write-Status "  No items or inventory is private for $($g.Name)" 'Yellow'
+                Write-Status ('  No items or inventory is private for {0}' -f $g.Name) 'Yellow'
+                $lines.Add(('--- {0} ---' -f $g.Name))
+                $lines.Add('  No items / private inventory')
+                $lines.Add('')
                 continue
             }
 
@@ -880,132 +1907,569 @@ function Do-InventorySnapshot {
                 $descriptions = $inv._descMap
             } else {
                 foreach ($d in $inv.descriptions) {
-                    $key = "$($d.classid)_$($d.instanceid)"
-                    $descriptions[$key] = $d
+                    $descriptions[('{0}_{1}' -f $d.classid, $d.instanceid)] = $d
                 }
             }
 
-            $assets = $inv.assets
-            if (-not $assets -or $assets.Count -eq 0) {
-                Write-Status "  Empty inventory for $($g.Name)" 'Yellow'
-                continue
-            }
-
             $counted = @{}
-            foreach ($a in $assets) {
-                $key = "$($a.classid)_$($a.instanceid)"
+            foreach ($a in $inv.assets) {
+                $key = '{0}_{1}' -f $a.classid, $a.instanceid
                 $amount = 1
                 if ($a.amount) { $amount = [int]$a.amount }
                 if ($counted.ContainsKey($key)) { $counted[$key] += $amount } else { $counted[$key] = $amount }
             }
 
-            Write-Status "  Unique items: $($counted.Count). Fetching prices (slow)..." 'DarkGray'
+            if ($counted.Count -eq 0) {
+                Write-Status ('  Inventory empty for {0}' -f $g.Name) 'Yellow'
+                $lines.Add(('--- {0} ---' -f $g.Name))
+                $lines.Add('  Inventory empty')
+                $lines.Add('')
+                continue
+            }
 
+            # Group by market_hash_name: one price request per unique market item (not per stack instance)
+            $byHash = @{}   # name -> @{ Qty = n; Desc = d }
             foreach ($key in $counted.Keys) {
-                if ($script:StopRequested) { break }
-                Process-Hotkeys
-
                 $d = $descriptions[$key]
                 if (-not $d) { continue }
+                if ($g.Id -eq '753' -and $steamFilter -ne 'All') {
+                    $cat = Get-SteamItemCategory $d
+                    if (-not (Test-SteamFilterMatch -category $cat -filter $steamFilter)) { continue }
+                }
                 if ($d.marketable -eq 0 -or $d.marketable -eq $false) { continue }
-
                 $name = $d.market_hash_name
                 if ([string]::IsNullOrWhiteSpace($name)) { $name = $d.name }
                 if ([string]::IsNullOrWhiteSpace($name)) { continue }
-
-                $priceUser = $null
-                $priceUsd  = $null
-                try {
-                    Start-Sleep -Seconds $script:Settings.MarketDelaySeconds
-                    $q = [uri]::EscapeDataString($name)
-
-                    $urlUser = "https://steamcommunity.com/market/priceoverview/?appid=$($g.Id)&currency=$currencyId&market_hash_name=$q"
-                    $r1 = Invoke-WebRequest -Uri $urlUser -UseBasicParsing -TimeoutSec 15
-                    $j1 = $r1.Content | ConvertFrom-Json
-                    if ($j1.success -and $j1.median_price) {
-                        $priceUser = ($j1.median_price -replace '[^\d.,]', '') -replace ',', '.'
-                    }
-
-                    Start-Sleep -Seconds $script:Settings.MarketDelaySeconds
-                    $urlUsd = "https://steamcommunity.com/market/priceoverview/?appid=$($g.Id)&currency=1&market_hash_name=$q"
-                    $r2 = Invoke-WebRequest -Uri $urlUsd -UseBasicParsing -TimeoutSec 15
-                    $j2 = $r2.Content | ConvertFrom-Json
-                    if ($j2.success -and $j2.median_price) {
-                        $priceUsd = ($j2.median_price -replace '[^\d.,]', '') -replace ',', '.'
-                    }
-                } catch {}
-
-                $qty = $counted[$key]
-                $linePriceUser = if ($priceUser) { "$priceUser $currencyName" } else { "N/A" }
-                $linePriceUsd  = if ($priceUsd)  { "$priceUsd USD" } else { "N/A" }
-
-                $line = "$name  x$qty  |  $linePriceUser  |  $linePriceUsd"
-                $lines.Add($line)
-                Write-Status "  $line" 'Gray'
-
-                if ($priceUser) {
-                    $val = 0.0
-                    if ([double]::TryParse($priceUser, [System.Globalization.NumberStyles]::Any, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$val)) {
-                        $totalUser += $val * $qty
-                    }
+                $qty = [int]$counted[$key]
+                if ($byHash.ContainsKey($name)) {
+                    $byHash[$name].Qty += $qty
+                } else {
+                    $byHash[$name] = @{ Qty = $qty; Name = $name }
                 }
-                if ($priceUsd) {
-                    $val = 0.0
-                    if ([double]::TryParse($priceUsd, [System.Globalization.NumberStyles]::Any, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$val)) {
-                        $totalUsd += $val * $qty
-                    }
-                }
-                $itemCount += $qty
             }
+
+            $uniqueNames = @($byHash.Keys)
+            $gameMarketableCount = $uniqueNames.Count
+            Write-Status ('  Assets: {0} | Unique marketable for pricing: {1}' -f $counted.Count, $gameMarketableCount) 'DarkGray'
+            if ($gameMarketableCount -gt 0) {
+                $estSec = [int]($gameMarketableCount * 13)
+                Write-Status ('  Price: 1 request per unique item (~12-16s). ETA ~{0} min. [S]=Stop' -f [Math]::Max(1, [int]($estSec / 60))) 'Yellow'
+            }
+
+            $gameItemCount = 0
+            $lines.Add(('--- {0} ---' -f $g.Name))
+            $idxPrice = 0
+
+            foreach ($name in ($uniqueNames | Sort-Object)) {
+                if ($script:StopRequested) { break }
+                Process-Hotkeys
+                $idxPrice++
+                $qty = [int]$byHash[$name].Qty
+
+                # Exactly ONE Steam market request per unique item (selected currency only)
+                Start-SleepInterruptible -Seconds (Get-MarketDelaySeconds)
+                if ($script:StopRequested) { break }
+
+                $priceUserRaw = Get-MarketPriceRaw -AppId ([string]$g.Id) -MarketHashName ([string]$name) -CurrencyId ([int]$currencyId)
+
+                $lineUser = Format-MarketPrice $priceUserRaw $currencyKey $currencyName
+                $line = '{0}  x{1}  |  {2}' -f $name, $qty, $lineUser
+                $lines.Add($line)
+                $tag = '[{0}/{1}]' -f $idxPrice, $gameMarketableCount
+                if ($lineUser -eq 'N/A') {
+                    Write-Status ('  {0} {1}  (no market price)' -f $tag, $line) 'Yellow'
+                } else {
+                    Write-Status ('  {0} {1}' -f $tag, $line) 'Gray'
+                }
+
+                $priceUserVal = Parse-SteamPriceValue $priceUserRaw
+                if ($null -ne $priceUserVal) { $totalUser += ([double]$priceUserVal * $qty) }
+                $itemCount += $qty
+                $gameItemCount += $qty
+            }
+
+            if ($gameMarketableCount -eq 0) {
+                Write-Status ('  No marketable items found for {0} (or filtered out by Steam filter)' -f $g.Name) 'Yellow'
+                $lines.Add('  No marketable items (or filtered out)')
+            } else {
+                Write-Status ('  Marketable items processed: {0}' -f $gameMarketableCount) 'DarkGray'
+            }
+            $lines.Add('')
         } catch {
-            Write-Status "  Error loading $($g.Name): $($_.Exception.Message)" 'Red'
-            Write-Status "  Tips: inventory must be public, try again in a few minutes, or check Steam status." 'Yellow'
+            Write-Status ('  Error {0}: {1}' -f $g.Name, $_.Exception.Message) 'Red'
+            $lines.Add(('--- {0} ---' -f $g.Name))
+            $lines.Add(('  Error: {0}' -f $_.Exception.Message))
+            $lines.Add('')
         }
     }
 
-    $lines.Add("")
-    $lines.Add("TOTAL items: $itemCount")
-    $lines.Add(("TOTAL: {0:N2} {1}  |  {2:N2} USD" -f $totalUser, $currencyName, $totalUsd))
-    $lines | Set-Content $file -Encoding UTF8
+    $lines.Add('')
+    $lines.Add(('TOTAL items: {0}' -f $itemCount))
+    $lines.Add(('TOTAL median: {0:N2} {1}' -f $totalUser, $currencyName))
+    $lines | Set-Content -Path $file -Encoding UTF8
 
-    Write-Status ""
-    Write-Status "Snapshot saved: $file" 'Green'
-    Write-Status ("TOTAL: {0:N2} {1}  |  {2:N2} USD" -f $totalUser, $currencyName, $totalUsd) 'Cyan'
+    Write-Status ''
+    Write-Status ('Saved: {0}' -f $file) 'Green'
+    Write-Status ('TOTAL median: {0:N2} {1}' -f $totalUser, $currencyName) 'Cyan'
+}
+
+$script:StatsHttpJob = $null
+$script:StatsHttpPort = 6996
+
+function Get-LanIPv4Addresses {
+    $ips = New-Object System.Collections.Generic.List[string]
+    try {
+        $candidates = [System.Net.Dns]::GetHostAddresses([System.Net.Dns]::GetHostName()) |
+            Where-Object { $_.AddressFamily -eq 'InterNetwork' } |
+            ForEach-Object { $_.IPAddressToString } |
+            Where-Object { $_ -notlike '127.*' }
+        foreach ($ip in $candidates) { [void]$ips.Add($ip) }
+    } catch {}
+    try {
+        Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+            Where-Object { $_.IPAddress -notlike '127.*' } |
+            ForEach-Object {
+                if ($ips -notcontains $_.IPAddress) { [void]$ips.Add($_.IPAddress) }
+            }
+    } catch {}
+    return @($ips)
+}
+
+function Test-StatsHttpEnabled {
+    try {
+        $v = $script:Settings.StatsHttpEnabled
+        if ($v -is [bool]) { return $v }
+        if ($v -eq $true -or [string]$v -eq 'True' -or [string]$v -eq '1') { return $true }
+    } catch {}
+    return $false
+}
+
+function Stop-StatsHttpServer {
+    if ($null -ne $script:StatsHttpJob) {
+        try { Stop-Job -Job $script:StatsHttpJob -Force -ErrorAction SilentlyContinue } catch {}
+        try { Remove-Job -Job $script:StatsHttpJob -Force -ErrorAction SilentlyContinue } catch {}
+        $script:StatsHttpJob = $null
+    }
+    try {
+        Get-Job -Name 'ASFStatsHttp' -ErrorAction SilentlyContinue | ForEach-Object {
+            try { Stop-Job $_ -Force -ErrorAction SilentlyContinue } catch {}
+            try { Remove-Job $_ -Force -ErrorAction SilentlyContinue } catch {}
+        }
+    } catch {}
+}
+
+function Test-StatsHttpServerRunning {
+    if ($null -eq $script:StatsHttpJob) { return $false }
+    try {
+        return ([string]$script:StatsHttpJob.State -eq 'Running')
+    } catch {
+        return $false
+    }
+}
+
+function Start-StatsHttpServer {
+    # Background job + TcpListener on 0.0.0.0:port (localhost + LAN, no admin)
+    if (-not (Test-StatsHttpEnabled)) { return $false }
+
+    $port = 6996
+    try { $port = [int]$script:Settings.StatsHttpPort } catch {}
+    if ($port -lt 1 -or $port -gt 65535) { $port = 6996 }
+    $script:StatsHttpPort = $port
+    $htmlPath = Get-Path 'HtmlReportFile'
+
+    if (Test-StatsHttpServerRunning) { return $true }
+    Stop-StatsHttpServer
+
+    $serverScript = {
+        param([string]$FilePath, [int]$ListenPort)
+        $listener = $null
+        try {
+            $listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Any, $ListenPort)
+            $listener.Server.SetSocketOption(
+                [System.Net.Sockets.SocketOptionLevel]::Socket,
+                [System.Net.Sockets.SocketOptionName]::ReuseAddress,
+                $true
+            )
+            $listener.Start()
+            while ($true) {
+                try {
+                    if (-not $listener.Pending()) {
+                        Start-Sleep -Milliseconds 150
+                        continue
+                    }
+                    $client = $listener.AcceptTcpClient()
+                    try {
+                        $client.ReceiveTimeout = 8000
+                        $client.SendTimeout = 15000
+                        $stream = $client.GetStream()
+                        $buf = New-Object byte[] 4096
+                        $null = $stream.Read($buf, 0, $buf.Length)
+
+                        $status = '200 OK'
+                        if (Test-Path -LiteralPath $FilePath) {
+                            $bodyBytes = [System.IO.File]::ReadAllBytes($FilePath)
+                        } else {
+                            $msg = '<!DOCTYPE html><html><body style="font-family:sans-serif;background:#111;color:#eee"><h1>Report not generated yet</h1><p>In the script open menu <b>H</b> first.</p></body></html>'
+                            $bodyBytes = [System.Text.Encoding]::UTF8.GetBytes($msg)
+                            $status = '404 Not Found'
+                        }
+                        $header = "HTTP/1.1 $status`r`nContent-Type: text/html; charset=utf-8`r`nContent-Length: $($bodyBytes.Length)`r`nConnection: close`r`nAccess-Control-Allow-Origin: *`r`nCache-Control: no-cache`r`n`r`n"
+                        $headerBytes = [System.Text.Encoding]::ASCII.GetBytes($header)
+                        $stream.Write($headerBytes, 0, $headerBytes.Length)
+                        $stream.Write($bodyBytes, 0, $bodyBytes.Length)
+                        $stream.Flush()
+                    } finally {
+                        try { $client.Close() } catch {}
+                    }
+                } catch {
+                    Start-Sleep -Milliseconds 50
+                }
+            }
+        } catch {
+            # bind failed
+        } finally {
+            try { if ($null -ne $listener) { $listener.Stop() } } catch {}
+        }
+    }
+
+    try {
+        $script:StatsHttpJob = Start-Job -Name 'ASFStatsHttp' -ScriptBlock $serverScript -ArgumentList $htmlPath, $port
+        Start-Sleep -Milliseconds 700
+        if (-not (Test-StatsHttpServerRunning)) {
+            Write-Status ('LAN stats server failed to start on port {0}.' -f $port) 'Red'
+            Write-Status ('Port may be in use. Close other apps using {0}, then retry.' -f $port) 'Yellow'
+            Stop-StatsHttpServer
+            return $false
+        }
+        return $true
+    } catch {
+        Write-Status ('Could not start stats HTTP server: {0}' -f $_.Exception.Message) 'Yellow'
+        Stop-StatsHttpServer
+        return $false
+    }
+}
+
+function Get-StatsHttpUrls {
+    $port = 6996
+    try { $port = [int]$script:StatsHttpPort } catch {}
+    try { if ($script:Settings.StatsHttpPort) { $port = [int]$script:Settings.StatsHttpPort } } catch {}
+    $list = New-Object System.Collections.Generic.List[string]
+    [void]$list.Add(('http://127.0.0.1:{0}/' -f $port))
+    [void]$list.Add(('http://localhost:{0}/' -f $port))
+    foreach ($ip in (Get-LanIPv4Addresses)) {
+        [void]$list.Add(('http://{0}:{1}/' -f $ip, $port))
+    }
+    return @($list | Select-Object -Unique)
+}
+
+function Show-StatsHttpMenu {
+    while ($true) {
+        $state = if (Test-StatsHttpEnabled) { 'ON' } else { 'OFF' }
+        $running = if (Test-StatsHttpServerRunning) { 'listening' } else { 'not listening' }
+        Write-Status ''
+        $port = Get-ConfiguredHttpPort
+        Write-Status ('=== LAN stats server (port {0}) ===' -f $port) 'Yellow'
+        Write-Status ('Setting: {0}  |  Process: {1}' -f $state, $running) 'DarkGray'
+        Write-Status '  1. Enable' 'Green'
+        Write-Status '  2. Disable' 'Yellow'
+        Write-Status '  B. Back' 'DarkGray'
+        $c = (Read-Host 'Choice').Trim()
+        if (Test-IsBack $c) { $script:WentBack = $true; return }
+        if ($c -eq '1') {
+            $script:Settings.StatsHttpEnabled = $true
+            Save-Config
+            Write-Status 'LAN stats server: ENABLED.' 'Green'
+            Write-Status 'IMPORTANT: fully close this script and start it again so the server binds cleanly.' 'Yellow'
+            Write-Status 'After restart: open menu H once, then open a URL below in the browser.' 'Yellow'
+            $ok = Start-StatsHttpServer
+            if ($ok) {
+                Write-Status 'Server is listening in this session:' 'Green'
+                foreach ($u in (Get-StatsHttpUrls)) {
+                    Write-Status ('  {0}' -f $u) 'Cyan'
+                }
+            } else {
+                Write-Status 'Server did not start now. Restart the script, then press H.' 'Yellow'
+            }
+            return
+        }
+        if ($c -eq '2') {
+            $script:Settings.StatsHttpEnabled = $false
+            Save-Config
+            Stop-StatsHttpServer
+            Write-Status 'LAN stats server: DISABLED. Port closed. HTML file still works locally.' 'Yellow'
+            return
+        }
+        Write-Status 'Invalid choice.' 'Red'
+    }
+}
+
+function Generate-HtmlReport {
+    # Builds asf_manager_stats.html from cache, fail counts, logs, incomplete lists
+    $path = Get-Path 'HtmlReportFile'
+    $now = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+    $httpEnabled = Test-StatsHttpEnabled
+    if ($httpEnabled) {
+        $null = Start-StatsHttpServer
+        $httpUrls = @(Get-StatsHttpUrls)
+    } else {
+        $httpUrls = @()
+    }
+    $primaryLan = ($httpUrls | Where-Object { $_ -notmatch '127\.0\.0\.1' } | Select-Object -First 1)
+    if (-not $primaryLan -and $httpUrls.Count -gt 0) { $primaryLan = $httpUrls[0] }
+    if (-not $primaryLan) { $primaryLan = '#' }
+
+    $bots = @()
+    Ensure-BotStorage
+    for ($i = 0; $i -lt $script:Bots.Count; $i++) {
+        $b = $script:Bots[$i]
+        if ($null -eq $b -or [string]::IsNullOrWhiteSpace([string]$b.Name)) { continue }
+        $bots += $b
+    }
+
+    $ssList = Load-IdList (Get-Path 'ServerSideFile')
+    $blList = Load-IdList (Get-Path 'BlacklistFile')
+
+    # Aggregate cache by SteamID64
+    $perBot = @{}
+    foreach ($b in $bots) {
+        $perBot[[string]$b.SteamId64] = @{
+            Name = [string]$b.Name
+            SteamId64 = [string]$b.SteamId64
+            Total = 0; Complete = 0; Incomplete = 0; Unknown = 0; Unlocked = 0
+        }
+    }
+
+    $unlockedRows = New-Object System.Collections.Generic.List[string]
+    $incompleteRows = New-Object System.Collections.Generic.List[string]
+
+    foreach ($key in @($script:Cache.games.Keys)) {
+        $parts = $key -split ':', 2
+        if ($parts.Count -lt 2) { continue }
+        $sid = $parts[0]
+        $appid = $parts[1]
+        $e = $script:Cache.games[$key]
+        if (-not $perBot.ContainsKey($sid)) {
+            $perBot[$sid] = @{ Name = $sid; SteamId64 = $sid; Total = 0; Complete = 0; Incomplete = 0; Unknown = 0; Unlocked = 0 }
+        }
+        $perBot[$sid].Total++
+        $st = $null
+        $ach = $null
+        try { if ($null -ne $e.schemaTotal) { $st = [int]$e.schemaTotal } } catch {}
+        try { if ($null -ne $e.achieved) { $ach = [int]$e.achieved } } catch {}
+        $status = 'unknown'
+        if ($null -ne $st -and $st -gt 0) {
+            if ($null -ne $ach -and $ach -ge $st) { $status = 'complete'; $perBot[$sid].Complete++ }
+            elseif ($null -ne $ach -and $ach -lt $st) { $status = 'incomplete'; $perBot[$sid].Incomplete++ }
+            else { $status = 'unknown'; $perBot[$sid].Unknown++ }
+        } else {
+            $perBot[$sid].Unknown++
+        }
+        if ($e.lastUnlock) {
+            $perBot[$sid].Unlocked++
+            $unlockedRows.Add(('<tr><td>{0}</td><td>{1}</td><td>{2}</td><td>{3}</td><td>{4}/{5}</td></tr>' -f `
+                ($perBot[$sid].Name), $appid, $e.lastUnlock, $status, $ach, $st))
+        }
+        if ($status -eq 'incomplete') {
+            $incompleteRows.Add(('<tr><td>{0}</td><td>{1}</td><td>{2}/{3}</td><td>{4}</td></tr>' -f `
+                ($perBot[$sid].Name), $appid, $ach, $st, $e.lastCheck))
+        }
+    }
+
+    # Fail counts
+    $failRows = New-Object System.Collections.Generic.List[string]
+    foreach ($fk in @($script:FailCounts.Keys)) {
+        $cnt = [int]$script:FailCounts[$fk]
+        if ($cnt -le 0) { continue }
+        $fp = $fk -split ':', 2
+        $failRows.Add(('<tr><td>{0}</td><td>{1}</td><td>{2}</td></tr>' -f $fp[0], $(if ($fp.Count -gt 1) { $fp[1] } else { '' }), $cnt))
+    }
+
+    # Recent log
+    $logRows = New-Object System.Collections.Generic.List[string]
+    $logPath = Get-Path 'LogFile'
+    if (Test-Path $logPath) {
+        $lines = Get-Content $logPath -Encoding UTF8 -ErrorAction SilentlyContinue
+        if ($lines.Count -gt 1) {
+            $tail = $lines | Select-Object -Last 80
+            foreach ($ln in $tail) {
+                if ($ln -match '^timestamp') { continue }
+                $cols = $ln -split ',', 6
+                if ($cols.Count -ge 5) {
+                    $logRows.Add(('<tr><td>{0}</td><td>{1}</td><td>{2}</td><td>{3}</td><td>{4}</td><td>{5}</td></tr>' -f `
+                        $cols[0], $cols[1], $cols[2], $cols[3], $cols[4], ($cols[5] -replace '"', '')))
+                }
+            }
+        }
+    }
+
+    # Incomplete files
+    $incSection = New-Object System.Collections.Generic.List[string]
+    foreach ($b in $bots) {
+        $incPath = Join-Path $scriptDir ('incomplete_{0}.txt' -f $b.Name)
+        $ids = Load-IdList $incPath
+        $incSection.Add(('<h3>{0} - {1} AppIDs</h3><p class="muted">{2}</p>' -f $b.Name, $ids.Count, (($ids | Select-Object -First 40) -join ', ')))
+    }
+
+    $botCards = New-Object System.Collections.Generic.List[string]
+    foreach ($sid in $perBot.Keys) {
+        $p = $perBot[$sid]
+        $safeName = ([string]$p.Name) -replace '[<>&"]', ''
+        $card = '<div class="card"><h3>{0}</h3><p class="muted">SteamID64: {1}</p><ul>' -f $safeName, $p.SteamId64
+        $card += ('<li>Games in cache: <b>{0}</b></li>' -f $p.Total)
+        $card += ('<li>100% complete: <b class="ok">{0}</b></li>' -f $p.Complete)
+        $card += ('<li>Incomplete: <b class="warn">{0}</b></li>' -f $p.Incomplete)
+        $card += ('<li>Unknown / no schema: <b>{0}</b></li>' -f $p.Unknown)
+        $card += ('<li>Recorded unlocks: <b class="ok">{0}</b></li>' -f $p.Unlocked)
+        $card += '</ul></div>'
+        [void]$botCards.Add($card)
+    }
+    if ($botCards.Count -eq 0) {
+        [void]$botCards.Add('<p class="muted">No bots / cache empty. Run Scan library first.</p>')
+    }
+
+    $html = @"
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>ASF Manager Stats</title>
+<style>
+  :root { --bg:#0f1419; --card:#1a2332; --text:#e7ecf3; --muted:#8b9bb4; --ok:#3dd68c; --warn:#f5a524; --bad:#f76c6c; --line:#2a3548; }
+  body { margin:0; font-family:Segoe UI,system-ui,sans-serif; background:var(--bg); color:var(--text); }
+  header { padding:24px 28px; border-bottom:1px solid var(--line); position:relative; }
+  .header-row { display:flex; align-items:flex-start; justify-content:space-between; gap:16px; }
+  h1 { margin:0 0 6px; font-size:22px; }
+  .gh-box { text-align:right; }
+  .gh { color:var(--muted); text-decoration:none; font-size:12px; white-space:nowrap; opacity:0.75; display:block; }
+  .gh:hover { opacity:1; text-decoration:underline; }
+  .gh-lan { margin-top:4px; }
+  .muted { color:var(--muted); }
+  main { padding:20px 28px 48px; max-width:1100px; margin:0 auto; }
+  h2 { margin:28px 0 12px; font-size:18px; border-bottom:1px solid var(--line); padding-bottom:6px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(240px,1fr)); gap:14px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px 16px; }
+  .card h3 { margin:0 0 8px; font-size:16px; }
+  .card ul { margin:0; padding-left:18px; line-height:1.6; }
+  .ok { color:var(--ok); } .warn { color:var(--warn); } .bad { color:var(--bad); }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th,td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--line); }
+  th { color:var(--muted); font-weight:600; }
+  .tag { display:inline-block; background:var(--card); border:1px solid var(--line); border-radius:999px; padding:4px 10px; margin:4px 6px 0 0; font-size:12px; }
+  footer { padding:16px 28px 32px; color:var(--muted); font-size:12px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="header-row">
+    <div>
+      <h1>ASF Achievements + Play Manager - Stats</h1>
+      <div class="muted">Generated: $now</div>
+    </div>
+    <div class="gh-box">
+      <a class="gh" href="https://github.com/HongHu6996/ASFSteamAchievementsUnlocker" target="_blank" rel="noopener noreferrer">GitHub</a>
+$(if ($httpEnabled -and $primaryLan -ne '#') { "      <a class=`"gh gh-lan`" href=`"$primaryLan`" target=`"_blank`" rel=`"noopener noreferrer`">LAN stats :6996</a>`n" } else { "      <span class=`"gh gh-lan`">LAN server off</span>`n" })    </div>
+  </div>
+  <div style="margin-top:10px">
+    <span class="tag">Bots: $($bots.Count)</span>
+    <span class="tag">Cache games: $($script:Cache.games.Count)</span>
+    <span class="tag">Blacklist: $($blList.Count)</span>
+    <span class="tag">Server-side: $($ssList.Count)</span>
+    <span class="tag">Fail keys: $($script:FailCounts.Count)</span>
+  </div>
+</header>
+<main>
+  <h2>Bots overview</h2>
+  <div class="grid">
+    $($botCards -join "`n")
+  </div>
+
+  <h2>Incomplete (from cache)</h2>
+  <table>
+    <tr><th>Bot</th><th>AppID</th><th>Progress</th><th>Last check</th></tr>
+    $(if ($incompleteRows.Count) { ($incompleteRows | Select-Object -First 200) -join "`n" } else { '<tr><td colspan="4" class="muted">None</td></tr>' })
+  </table>
+
+  <h2>Incomplete lists (files)</h2>
+  $($incSection -join "`n")
+
+  <h2>Recent unlocks (cache lastUnlock)</h2>
+  <table>
+    <tr><th>Bot</th><th>AppID</th><th>When (UTC)</th><th>Status</th><th>Progress</th></tr>
+    $(if ($unlockedRows.Count) { ($unlockedRows | Select-Object -Last 100) -join "`n" } else { '<tr><td colspan="5" class="muted">No unlocks recorded yet</td></tr>' })
+  </table>
+
+  <h2>Fail counts</h2>
+  <table>
+    <tr><th>SteamID64</th><th>AppID</th><th>Fails</th></tr>
+    $(if ($failRows.Count) { $failRows -join "`n" } else { '<tr><td colspan="3" class="muted">None</td></tr>' })
+  </table>
+
+  <h2>Server-side / problem list</h2>
+  <p>$(($ssList | ForEach-Object { "<span class='tag'>$_</span>" }) -join ' ')</p>
+
+  <h2>Blacklist</h2>
+  <p>$(($blList | ForEach-Object { "<span class='tag'>$_</span>" }) -join ' ')</p>
+
+  <h2>CSV log (last rows)</h2>
+  <table>
+    <tr><th>Time</th><th>Bot</th><th>AppID</th><th>Action</th><th>OK</th><th>Message</th></tr>
+    $(if ($logRows.Count) { $logRows -join "`n" } else { '<tr><td colspan="6" class="muted">No log yet</td></tr>' })
+  </table>
+</main>
+<footer>Local report from achievement_cache.json, fail_counts.json, unlock_log.csv, incomplete_*.txt</footer>
+</body>
+</html>
+"@
+
+        try {
+        [System.IO.File]::WriteAllText($path, $html, (New-Object System.Text.UTF8Encoding $false))
+        Write-Status ('HTML stats saved: {0}' -f $path) 'Green'
+        if ($httpEnabled -and $httpUrls.Count -gt 0) {
+            foreach ($u in $httpUrls) {
+                Write-Status ('  Stats URL: {0}' -f $u) 'Cyan'
+            }
+            Write-Status '  (same Wi-Fi/LAN devices can open the non-localhost URL while this script runs)' 'DarkGray'
+        } else {
+            Write-Status '  LAN HTTP server is OFF. Enable it with menu T if needed.' 'DarkGray'
+        }
+        return $path
+    } catch {
+        Write-Status ('Failed to write HTML report: {0}' -f $_.Exception.Message) 'Red'
+        return $null
+    }
 }
 
 function Manage-Blacklist {
     $path = Get-Path 'BlacklistFile'
     while ($true) {
         $list = Load-IdList $path
-        Write-Status ""
-        Write-Status "=== Blacklist ===" 'Cyan'
+        Write-Status ''
+        Write-Status '=== Blacklist (global AppIDs) ===' 'Cyan'
         if ($list.Count -eq 0) {
-            Write-Status "  (empty)" 'DarkGray'
+            Write-Status '  (empty)' 'DarkGray'
         } else {
             for ($i = 0; $i -lt $list.Count; $i++) {
-                Write-Status ("  {0}. {1}" -f ($i + 1), $list[$i])
+                Write-Status ('  {0}. {1}' -f ($i + 1), $list[$i])
             }
         }
-        Write-Status ""
-        Write-Status "1. Add AppID to blacklist"
-        Write-Status "2. Remove AppID from blacklist"
-        Write-Status "0. Back to main menu"
-        $c = Read-Host "Choice"
-        if ($c -eq '0') { return }
+        Write-Status '1. Add   2. Remove   B. Back'
+        $c = Read-Host 'Choice'
+        if (Test-IsBack $c) { $script:WentBack = $true; return }
         if ($c -eq '1') {
-            $id = Read-Host "Enter AppID to add"
+            $id = Read-Host 'AppID to add (B to go back)'
+            if (Test-IsBack $id) { $script:WentBack = $true; return }
             if ($id -match '^\d+$') {
                 $list += $id
                 Save-IdList $path $list
-                Write-Status "Added $id" 'Green'
+                Write-Status 'Added' 'Green'
             }
-        }
-        elseif ($c -eq '2') {
-            $id = Read-Host "Enter AppID to remove"
+        } elseif ($c -eq '2') {
+            $id = Read-Host 'AppID to remove (B to go back)'
+            if (Test-IsBack $id) { return }
             if ($id -match '^\d+$') {
-                $newList = @($list | Where-Object { $_ -ne $id })
-                Save-IdList $path $newList
-                Write-Status "Removed (if existed)" 'Green'
+                Save-IdList $path @($list | Where-Object { $_ -ne $id })
+                Write-Status 'Removed' 'Green'
             }
         }
     }
@@ -1014,186 +2478,321 @@ function Manage-Blacklist {
 function Show-ServerSide {
     $path = Get-Path 'ServerSideFile'
     $list = Load-IdList $path
-    Write-Status ""
-    Write-Status "=== Server-side / problematic list ===" 'Cyan'
-    Write-Status "Games that failed aset multiple times appear here." 'DarkGray'
-    Write-Status ""
+    Write-Status ''
+    Write-Status '=== Server-side / problem list ===' 'Cyan'
+    Write-Status 'Format: SteamID64|AppID' 'DarkGray'
     if ($list.Count -eq 0) {
-        Write-Status "  List is empty." 'Yellow'
-        Write-Status "  (Games are added only after several failed attempts)" 'DarkGray'
+        Write-Status '  (empty)' 'Yellow'
     } else {
-        foreach ($id in $list) { Write-Status "  $id" }
-        Write-Status ""
-        Write-Status "Total: $($list.Count)" 'Cyan'
+        $list | ForEach-Object { Write-Status ('  {0}' -f $_) }
     }
 }
 
 # ===================== MAIN =====================
 Load-Config
-Ensure-Credentials
+Ensure-BotsConfigured
 Load-Cache
 Load-FailCounts
+if (Test-StatsHttpEnabled) {
+    Write-Status ('LAN stats server setting is ON - starting port {0}...' -f (Get-ConfiguredHttpPort)) 'DarkYellow'
+    $null = Start-StatsHttpServer
+    if (Test-StatsHttpServerRunning) {
+        foreach ($u in (Get-StatsHttpUrls)) { Write-Status ('  {0}' -f $u) 'Cyan' }
+    } else {
+        Write-Status ('  Could not bind {0} yet. Use menu H after report, or menu K to retry.' -f (Get-ConfiguredHttpPort)) 'Yellow'
+    }
+}
 
 try {
     $null = Invoke-WebRequest -Uri (Get-AsfUrl 'ASF') -UseBasicParsing -TimeoutSec 10
-    Write-Status "ASF connection OK" 'Green'
+    Write-Status 'ASF connection OK' 'Green'
 } catch {
-    Write-Status "WARNING: Cannot reach ASF. Start ASF + enable IPC." 'Red'
+    Write-Status 'WARNING: Cannot reach ASF. Start ASF + enable IPC.' 'Red'
 }
 
 while ($true) {
     $script:StopRequested = $false
     $script:Paused = $false
-    Stop-AllPlaying
+    $script:WentBack = $false
 
     Clear-Host
-    Write-Status "========================================================" 'Cyan'
-    Write-Status "     ASF Achievements + Play Manager v1.1" 'Cyan'
-    Write-Status "     github.com/HongHu6996/ASFSteamAchievementsUnlocker" 'DarkGray'
-    Write-Status "========================================================" 'Cyan'
-    Write-Status "Bots: $($script:BotList -join ', ')" 'DarkGray'
-    Write-Status ""
-    Write-Status "  1. Scan library for incomplete achievements" 'White'
-    Write-Status "     (recommended first step, uses cache)" 'DarkGray'
-    Write-Status ""
-    Write-Status "  2. Unlock achievements in incomplete games only" 'Green'
-    Write-Status "  3. Unlock achievements in ALL games that have them" 'Green'
-    Write-Status ""
-    Write-Status "  4. Play / farm time on selected AppIDs" 'Magenta'
-    Write-Status "  5. Farm time on WHOLE library (safe chunks)" 'Magenta'
-    Write-Status ""
-    Write-Status "  6. Inventory price snapshot (Steam Market)" 'Yellow'
-    Write-Status ""
-    Write-Status "  7. Manage Blacklist" 'Cyan'
-    Write-Status "  8. Show server-side problem list" 'Cyan'
-    Write-Status ""
-    Write-Status "  9. Change settings (bots / API key / SteamID)" 'DarkGray'
-    Write-Status "  0. Exit" 'DarkGray'
-    Write-Status ""
-    Write-Status "During long tasks:  [P] Pause   [R] Resume   [S] Stop" 'DarkGray'
-    Write-Status ""
+    Write-Status '========================================================' 'Cyan'
+    Write-Status '     ASF Achievements + Play Manager v1.2' 'Cyan'
+    Write-Status '     github.com/HongHu6996/ASFSteamAchievementsUnlocker' 'DarkGray'
+    Write-Status '========================================================' 'Cyan'
+    Write-Status ('Active bot: {0}' -f (Get-ActiveBotName)) 'Green'
+    Write-Status ('All bots ({0}): {1}' -f (Get-BotCount), ((Get-BotNames) -join ', ')) 'DarkGray'
+    Write-Status ''
+    Write-Status '  1. Scan library' 'White'
+    Write-Status '  2. Unlock incomplete achievements' 'Green'
+    Write-Status '  3. Unlock by AppIDs (one or many)' 'Green'
+    Write-Status '  4. Unlock ALL games with achievements' 'Green'
+    Write-Status ''
+    Write-Status '  5. Play / farm selected AppIDs' 'Magenta'
+    Write-Host '  6. Farm ' -NoNewline -ForegroundColor Magenta
+    Write-Host 'ALL' -NoNewline -ForegroundColor Yellow
+    Write-Host ' library in safe chunks' -ForegroundColor Magenta
+    Write-Status ''
+    Write-Status '  7. Inventory snapshot' 'Yellow'
+    Write-Status ''
+    Write-Status '  8. Manage bots (add / delete / edit / switch active)' 'Cyan'
+    Write-Status '  9. Manage blacklist' 'Cyan'
+    Write-Status '  S. Show server-side problem list' 'Cyan'
+    Write-Status '  H. Generate / refresh HTML stats report' 'Yellow'
+    $lanState = if (Test-StatsHttpEnabled) { 'ON' } else { 'OFF' }
+    Write-Status ('  K. LAN stats server  [{0}]' -f $lanState) 'DarkYellow'
+    Write-Status ''
+    Write-Status '  0. Exit' 'DarkGray'
+    Write-Status ''
+    Write-Host 'Hotkeys during tasks: [P] Pause  [R] Resume  [S] Stop' -ForegroundColor Red
+    Write-Status 'Tip: type B to return to previous menu.' 'DarkGray'
+    Write-Status ''
 
-    $choice = Read-Host "Select function"
+    $choice = Read-Host 'Select function'
 
     try {
         switch ($choice) {
             '1' {
-                $null = Scan-Library
-                Read-Host "Press Enter to return to menu"
+                $bot = Get-ActiveBot
+                if ($null -eq $bot) { Write-Status 'No active bot. Use menu 8.' 'Red'; Start-Sleep -Seconds 1; continue }
+                $null = Scan-LibraryForBot $bot
+                Pause-AfterAction
             }
             '2' {
-                $listPath = Get-Path 'IncompleteListFile'
-                $targets = Load-IdList $listPath
+                $bot = Get-ActiveBot
+                if ($null -eq $bot) { Write-Status 'No active bot. Use menu 8.' 'Red'; Start-Sleep -Seconds 1; continue }
+                $incPath = Join-Path $scriptDir ('incomplete_{0}.txt' -f $bot.Name)
+                $targets = Load-IdList $incPath
                 if ($targets.Count -eq 0) {
-                    Write-Status "Incomplete list empty. Running scan first..." 'Yellow'
-                    $targets = Scan-Library
+                    Write-Status 'No incomplete list. Scanning first...' 'Yellow'
+                    $targets = Scan-LibraryForBot $bot
                 }
-                $play = Read-Host "Also short-launch games before unlock? (Y/N, default N)"
+                $play = Read-Host 'Short-launch before unlock? (Y/N, default N, B=back)'
+                if (Test-IsBack $play) { $script:WentBack = $true; continue }
                 $withPlay = $play -match '^[Yy]'
                 $sec = $script:Settings.DefaultPlaySeconds
                 if ($withPlay) {
-                    $in = Read-Host "Play seconds (default $sec)"
+                    $in = Read-Host ('Play seconds (default {0}, B=back)' -f $sec)
+                    if (Test-IsBack $in) { $script:WentBack = $true; continue }
                     if ($in -match '^\d+$') { $sec = [int]$in }
                 }
-                Do-Unlock $targets $withPlay $sec
-                Read-Host "Press Enter to return to menu"
+                Do-UnlockForBot -bot $bot -targets $targets -withPlay $withPlay -playSeconds $sec
+                Pause-AfterAction
             }
             '3' {
-                Write-Status "Building list of all games that have achievements..." 'Cyan'
-                $all = Get-OwnedAppIds
+                # Unlock by AppIDs via ASFAchievementManager: aset <bot> <appid> *
+                # One appid per aset call; multiple IDs = loop (single & multi)
+                $bot = Get-ActiveBot
+                if ($null -eq $bot) { Write-Status 'No active bot. Use menu 8.' 'Red'; Start-Sleep -Seconds 1; continue }
+                Write-Status 'Enter AppID(s) to unlock achievements for (comma-separated for several):' 'Cyan'
+                Write-Status 'Uses ASFAchievementManager: aset <bot> <appid> *' 'DarkGray'
+                Write-Status 'Type B to go back.' 'DarkGray'
+                $raw = Read-Host 'AppIDs'
+                if (Test-IsBack $raw) {
+                    $script:WentBack = $true
+                    continue
+                }
+                if ([string]::IsNullOrWhiteSpace($raw)) {
+                    Write-Status 'Empty input.' 'Yellow'
+                    Start-Sleep -Seconds 1
+                    continue
+                }
+                $targets = @($raw.Split(@(',', ';', ' '), [System.StringSplitOptions]::RemoveEmptyEntries) |
+                    ForEach-Object { $_.Trim() } |
+                    Where-Object { $_ -match '^\d+$' } |
+                    Select-Object -Unique)
+                if ($targets.Count -eq 0) {
+                    Write-Status 'No valid AppIDs.' 'Red'
+                    Pause-AfterAction
+                    continue
+                }
+                Write-Status ('Will unlock achievements for {0} AppID(s) on {1}: {2}' -f $targets.Count, $bot.Name, ($targets -join ', ')) 'Green'
+                $play = Read-Host 'Short-launch before unlock? (Y/N, default N, B=back)'
+                if (Test-IsBack $play) { $script:WentBack = $true; continue }
+                $withPlay = $play -match '^[Yy]'
+                $sec = $script:Settings.DefaultPlaySeconds
+                if ($withPlay) {
+                    $in = Read-Host ('Play seconds (default {0}, B=back)' -f $sec)
+                    if (Test-IsBack $in) { $script:WentBack = $true; continue }
+                    if ($in -match '^\d+$') { $sec = [int]$in }
+                }
+                Do-UnlockForBot -bot $bot -targets $targets -withPlay $withPlay -playSeconds $sec
+                Pause-AfterAction
+            }
+            '4' {
+                $bot = Get-ActiveBot
+                if ($null -eq $bot) { Write-Status 'No active bot. Use menu 8.' 'Red'; Start-Sleep -Seconds 1; continue }
+                Write-Status ('Building full achievements list for {0}...' -f $bot.Name) 'Cyan'
+                try {
+                    $all = @(Get-OwnedAppIds $bot.ApiKey $bot.SteamId64)
+                } catch {
+                    Write-Status ('Failed to load library: {0}' -f $_.Exception.Message) 'Red'
+                    Pause-AfterAction
+                    continue
+                }
                 $blacklist = Load-IdList (Get-Path 'BlacklistFile')
                 $serverside = Load-IdList (Get-Path 'ServerSideFile')
                 $targets = @()
                 $i = 0
                 foreach ($a in $all) {
                     $i++
-                    if ($i % 50 -eq 0) { Write-Status "  $i / $($all.Count)" 'DarkGray' }
-                    if ($a -in $blacklist -or $a -in $serverside) { continue }
-                    $st = Get-GameStatus $a
+                    if ($i % 50 -eq 0) { Write-Status ('  {0} / {1}' -f $i, $all.Count) 'DarkGray' }
+                    if ($a -in $blacklist) { continue }
+                    $ssTag = '{0}|{1}' -f $bot.SteamId64, $a
+                    if ($ssTag -in $serverside) { continue }
+                    $st = Get-GameStatus $bot $a
                     if ($st.Has) { $targets += $a }
                 }
-                Write-Status "Found $($targets.Count) games with achievements" 'Green'
-                $play = Read-Host "Also short-launch games before unlock? (Y/N, default N)"
+                Write-Status ('Found {0} games with achievements' -f $targets.Count) 'Green'
+                if ($targets.Count -eq 0) {
+                    Write-Status 'Nothing to unlock.' 'Yellow'
+                    Pause-AfterAction
+                    continue
+                }
+                $play = Read-Host 'Short-launch before unlock? (Y/N, default N, B=back)'
+                if (Test-IsBack $play) { $script:WentBack = $true; continue }
                 $withPlay = $play -match '^[Yy]'
                 $sec = $script:Settings.DefaultPlaySeconds
                 if ($withPlay) {
-                    $in = Read-Host "Play seconds (default $sec)"
+                    $in = Read-Host ('Play seconds (default {0}, B=back)' -f $sec)
+                    if (Test-IsBack $in) { $script:WentBack = $true; continue }
                     if ($in -match '^\d+$') { $sec = [int]$in }
                 }
-                Do-Unlock $targets $withPlay $sec
-                Read-Host "Press Enter to return to menu"
-            }
-            '4' {
-                Write-Status "Enter AppIDs separated by comma (example: 730,570,440)" 'Cyan'
-                $raw = Read-Host "AppIDs"
-                $targets = @($raw.Split(',') | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^\d+$' })
-                if ($targets.Count -eq 0) { Write-Status "No valid AppIDs" 'Red'; Read-Host "Enter"; continue }
-                Write-Status "Duration in seconds (60=1min, 300=5min, 1800=30min, 7200=2h)" 'DarkGray'
-                $in = Read-Host "Seconds (default $($script:Settings.DefaultPlaySeconds))"
-                $sec = $script:Settings.DefaultPlaySeconds
-                if ($in -match '^\d+$') { $sec = [Math]::Max($script:Settings.MinSafePlaySeconds, [int]$in) }
-                Do-PlayFarm $targets $sec $false
-                Read-Host "Press Enter to return to menu"
+                Do-UnlockForBot -bot $bot -targets $targets -withPlay $withPlay -playSeconds $sec
+                Pause-AfterAction
             }
             '5' {
-                $all = Get-OwnedAppIds
-                $blacklist = Load-IdList (Get-Path 'BlacklistFile')
-                $targets = @($all | Where-Object { $_ -notin $blacklist })
-                Write-Status "Whole library: $($targets.Count) games" 'Magenta'
-                Write-Status "Will play in chunks of $($script:Settings.LibraryFarmBatchSize)." 'DarkGray'
-                Write-Status "Duration in seconds (60=1min, 300=5min, 1800=30min, 7200=2h)" 'DarkGray'
-                $in = Read-Host "Seconds per chunk (default $($script:Settings.DefaultPlaySeconds))"
-                $sec = $script:Settings.DefaultPlaySeconds
-                if ($in -match '^\d+$') { $sec = [Math]::Max($script:Settings.MinSafePlaySeconds, [int]$in) }
-                Do-PlayFarm $targets $sec $true
-                Read-Host "Press Enter to return to menu"
+                Write-Status 'Enter AppIDs separated by comma (example: 730,570,440):' 'Cyan'
+                Write-Status 'Type B to go back.' 'DarkGray'
+                $raw = Read-Host 'AppIDs'
+                if (Test-IsBack $raw) {
+                    $script:WentBack = $true
+                    continue
+                }
+                if ([string]::IsNullOrWhiteSpace($raw)) {
+                    Write-Status 'Empty input.' 'Yellow'
+                    Start-Sleep -Seconds 1
+                    continue
+                }
+                $targets = @($raw.Split(@(',', ';', ' '), [System.StringSplitOptions]::RemoveEmptyEntries) |
+                    ForEach-Object { $_.Trim() } |
+                    Where-Object { $_ -match '^\d+$' } |
+                    Select-Object -Unique)
+                if ($targets.Count -eq 0) {
+                    Write-Status 'No valid AppIDs found.' 'Red'
+                    Pause-AfterAction
+                    continue
+                }
+                Write-Status ('Parsed {0} AppID(s): {1}' -f $targets.Count, ($targets -join ', ')) 'Green'
+
+                $bot = Get-ActiveBot
+                if ($null -eq $bot) { Write-Status 'No active bot. Use menu 8.' 'Red'; Start-Sleep -Seconds 1; continue }
+                Write-Status ('Using active bot: {0}' -f $bot.Name) 'Green'
+
+                Write-Status 'Duration seconds (60=1min, 300=5min, 1800=30min, 7200=2h)' 'DarkGray'
+                $in = Read-Host ('Seconds (default {0}, B=back)' -f $script:Settings.DefaultPlaySeconds)
+                if (Test-IsBack $in) { $script:WentBack = $true; continue }
+                $sec = [int]$script:Settings.DefaultPlaySeconds
+                if ($in -match '^\d+$') {
+                    $sec = [Math]::Max([int]$script:Settings.MinSafePlaySeconds, [int]$in)
+                }
+
+                $farmBots = New-Object System.Collections.ArrayList
+                [void]$farmBots.Add($bot)
+                Do-PlayFarmForBots -Targets $targets -PlaySeconds $sec -Chunked 0 -Bots $farmBots
+                Pause-AfterAction
             }
             '6' {
-                Do-InventorySnapshot
-                Read-Host "Press Enter to return to menu"
+                $bot = Get-ActiveBot
+                if ($null -eq $bot) { Write-Status 'No active bot. Use menu 8.' 'Red'; Start-Sleep -Seconds 1; continue }
+                Write-Status ('Loading library for {0}...' -f $bot.Name) 'Cyan'
+                try {
+                    $all = @(Get-OwnedAppIds $bot.ApiKey $bot.SteamId64)
+                } catch {
+                    Write-Status ('Failed to load library: {0}' -f $_.Exception.Message) 'Red'
+                    Pause-AfterAction
+                    continue
+                }
+                $blacklist = Load-IdList (Get-Path 'BlacklistFile')
+                $targets = @($all | Where-Object { $_ -notin $blacklist })
+                if ($targets.Count -eq 0) {
+                    Write-Status 'Library is empty (or everything is blacklisted).' 'Yellow'
+                    Pause-AfterAction
+                    continue
+                }
+                Write-Status ('Library of {0}: {1} games' -f $bot.Name, $targets.Count) 'Magenta'
+                Write-Status 'Duration seconds per chunk (60=1min, 300=5min, 1800=30min)' 'DarkGray'
+                $in = Read-Host ('Seconds (default {0}, B=back)' -f $script:Settings.DefaultPlaySeconds)
+                if (Test-IsBack $in) { $script:WentBack = $true; continue }
+                $sec = [int]$script:Settings.DefaultPlaySeconds
+                if ($in -match '^\d+$') {
+                    $sec = [Math]::Max([int]$script:Settings.MinSafePlaySeconds, [int]$in)
+                }
+
+                $farmBots = New-Object System.Collections.ArrayList
+                [void]$farmBots.Add($bot)
+                Do-PlayFarmForBots -Targets $targets -PlaySeconds $sec -Chunked 1 -Bots $farmBots
+                Pause-AfterAction
             }
             '7' {
-                Manage-Blacklist
+                Do-InventorySnapshot
+                Pause-AfterAction
             }
             '8' {
-                Show-ServerSide
-                Read-Host "Press Enter to return to menu"
+                Manage-Bots
+                Ensure-BotsConfigured
             }
-            '9' {
-                Write-Status "Current BotNames : $($script:Settings.BotNames)"
-                Write-Status "Current SteamId64: $($script:Settings.SteamId64)"
-                $keyPreview = if ($script:Settings.SteamApiKey.Length -gt 8) { $script:Settings.SteamApiKey.Substring(0,8) + '...' } else { '(empty)' }
-                Write-Status "Current API Key  : $keyPreview"
-                Write-Status ""
-                if ((Read-Host "Change BotNames? (Y/N)") -match '^[Yy]') {
-                    $script:Settings.BotNames = Read-Host "New BotNames (comma separated)"
-                    $script:BotList = @($script:Settings.BotNames -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+            '9' { Manage-Blacklist }
+            'S' {
+                Show-ServerSide
+                Pause-AfterAction
+            }
+            's' {
+                Show-ServerSide
+                Pause-AfterAction
+            }
+            'H' {
+                $p = Generate-HtmlReport
+                if ($p) {
+                    Write-Status ('Local file: {0}' -f $p) 'Cyan'
+                    if (Test-StatsHttpEnabled) {
+                        Write-Status ('LAN server listens on port {0} while the script is running.' -f (Get-ConfiguredHttpPort)) 'DarkGray'
+                    }
                 }
-                if ((Read-Host "Change SteamId64? (Y/N)") -match '^[Yy]') {
-                    $script:Settings.SteamId64 = Read-Host "New SteamId64"
+                Pause-AfterAction
+            }
+            'h' {
+                $p = Generate-HtmlReport
+                if ($p) {
+                    Write-Status ('Local file: {0}' -f $p) 'Cyan'
+                    if (Test-StatsHttpEnabled) {
+                        Write-Status ('LAN server listens on port {0} while the script is running.' -f (Get-ConfiguredHttpPort)) 'DarkGray'
+                    }
                 }
-                if ((Read-Host "Change API Key? (Y/N)") -match '^[Yy]') {
-                    $script:Settings.SteamApiKey = Read-Host "New API Key"
-                }
-                Save-Config
-                Ensure-Credentials
-                Write-Status "Saved." 'Green'
-                Read-Host "Press Enter to return to menu"
+                Pause-AfterAction
+            }
+            'K' {
+                Show-StatsHttpMenu
+                Pause-AfterAction
+            }
+            'k' {
+                Show-StatsHttpMenu
+                Pause-AfterAction
             }
             '0' {
                 Stop-AllPlaying
-                Write-Status "Bye!" 'Cyan'
+                Stop-StatsHttpServer
+                Write-Status 'Bye!' 'Cyan'
                 exit 0
             }
             default {
-                Write-Status "Unknown choice." 'Red'
+                Write-Status 'Unknown choice.' 'Red'
                 Start-Sleep -Seconds 1
             }
         }
-    }
-    catch {
-        Write-Status "Error: $($_.Exception.Message)" 'Red'
+    } catch {
+        Write-Status ('Error: {0}' -f $_.Exception.Message) 'Red'
         Stop-AllPlaying
-        Read-Host "Press Enter to return to menu"
+        Pause-AfterAction
     }
 }
