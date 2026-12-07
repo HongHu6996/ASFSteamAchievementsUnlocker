@@ -40,7 +40,11 @@ $DefaultSettings = @{
     HtmlReportFile           = 'asf_manager_stats.html'
     StatsHttpPort            = 6996
     StatsHttpEnabled         = $false
+    StatusFile               = 'asf_manager_status.json'
+    RemoteCmdDir             = 'remote_cmds'
 }
+
+
 
 $scriptDir  = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
 $ConfigPath = Join-Path $scriptDir $DefaultSettings.ConfigFile
@@ -57,7 +61,11 @@ $script:ResumePlayBots    = $null   # bots that should resume playing
 $script:SessionSuccess   = 0
 $script:SessionFailed    = 0
 $script:SessionUnlocks   = 0
-$script:OperationMode    = ''       # unlock | farm_chunk | farm_single
+$script:OperationMode    = ''       # unlock | farm_chunk | farm_single | scan
+$script:ActivityState    = 'Idle'
+$script:ActivityDetail   = ''
+$script:ActivityUpdated  = $null
+$script:WentBack         = $false
 $script:FarmPlaySeconds  = 0
 $script:FarmChunkSize    = 1
 $script:FarmChunkPause   = 0
@@ -71,6 +79,12 @@ $script:WorkSeconds      = 0.0
 $script:ProcessedCount   = 0
 $script:TotalEstimateSeconds = 0   # whole-operation ETA baseline (farm modes)
 $script:LastEtaShown         = $null
+$script:LastHtmlRefresh       = $null
+$script:RemoteMenuChoice      = $null
+$script:RemoteMenuArgs        = $null
+$script:RemoteFarmSeconds     = $null
+$script:RemoteAutoConfirm     = $false
+$script:RemoteSkipPause       = $false
 $script:Cache            = @{ version = 13; games = @{} }
 $script:FailCounts       = @{}
 $script:LastSteamCall    = [DateTime]::MinValue
@@ -751,15 +765,37 @@ function Load-Cache {
     if (-not (Test-Path -Path $path)) { return }
     try {
         $obj = Get-Content -Path $path -Raw -Encoding UTF8 | ConvertFrom-Json
+        $ver = 0
+        try { $ver = [int]$obj.version } catch { $ver = 0 }
         if ($obj.games) {
             foreach ($p in $obj.games.PSObject.Properties) {
+                $st = $p.Value.schemaTotal
+                $ach = $p.Value.achieved
+                $lc = $p.Value.lastCheck
+                $lu = $null
+                if ($p.Value.PSObject.Properties.Name -contains 'lastUnlock') { $lu = $p.Value.lastUnlock }
+                # v15: older builds stored achieved=0 when Steam player stats failed (schema-only).
+                # That inflated incomplete lists. Invalidate those entries so the next scan refetches.
+                if ($ver -lt 15) {
+                    $stN = $null
+                    $achN = $null
+                    try { if ($null -ne $st) { $stN = [int]$st } } catch {}
+                    try { if ($null -ne $ach) { $achN = [int]$ach } } catch {}
+                    if (($null -eq $lu) -and ($null -ne $stN) -and ($stN -gt 0) -and ($null -ne $achN) -and ($achN -eq 0)) {
+                        $ach = $null
+                        $lc = $null
+                    }
+                }
                 $script:Cache.games[$p.Name] = @{
-                    schemaTotal = $p.Value.schemaTotal
-                    achieved    = $p.Value.achieved
-                    lastCheck   = $p.Value.lastCheck
-                    lastUnlock  = $(if ($p.Value.PSObject.Properties.Name -contains 'lastUnlock') { $p.Value.lastUnlock } else { $null })
+                    schemaTotal = $st
+                    achieved    = $ach
+                    lastCheck   = $lc
+                    lastUnlock  = $lu
                 }
             }
+        }
+        if ($ver -lt 15) {
+            try { Save-Cache } catch {}
         }
     } catch {}
 }
@@ -767,7 +803,7 @@ function Load-Cache {
 function Save-Cache {
     try {
         $path = Get-Path 'CacheFile'
-        $out = @{ version = 14; games = $script:Cache.games }
+        $out = @{ version = 15; games = $script:Cache.games }
         [System.IO.File]::WriteAllText($path, ($out | ConvertTo-Json -Depth 6), (New-Object System.Text.UTF8Encoding $false))
     } catch {}
 }
@@ -827,8 +863,7 @@ function Register-Result([string]$SteamId64, [string]$AppId, [bool]$ok) {
 }
 
 function Get-GameStatus($bot, [string]$AppId, [bool]$Force = $false) {
-    # Uses cache aggressively. Prefer GetPlayerAchievements only (1 API call):
-    # it returns both achieved count and total - schema call is fallback only.
+    # Prefer GetPlayerAchievements (real player progress). Schema alone must NOT invent incomplete.
     $ck = Get-CacheKey $bot.SteamId64 $AppId
     if (-not $script:Cache.games.ContainsKey($ck)) {
         $script:Cache.games[$ck] = @{ schemaTotal = $null; achieved = $null; lastCheck = $null }
@@ -851,27 +886,33 @@ function Get-GameStatus($bot, [string]$AppId, [bool]$Force = $false) {
         }
     }
     if ($need) {
-        # 1 call first
         $prog = Get-PlayerAchieved $bot.ApiKey $bot.SteamId64 $AppId
         if ($prog.Ok) {
-            $e.achieved = $prog.Achieved
+            # Real player progress from Steam
+            $e.achieved = [int]$prog.Achieved
             $e.schemaTotal = [Math]::Max(0, [int]$prog.Total)
         } else {
-            # Fallback schema only when player stats unavailable
+            # Stats unavailable (private / no stats / blocked). Schema may still list achievements,
+            # but we must NOT treat that as "0 of N unlocked" - that massively inflates incomplete lists.
             $schema = Get-SchemaCount $bot.ApiKey $AppId
             if ($schema -ge 0) {
                 $e.schemaTotal = [Math]::Max(0, $schema)
             } else {
-                $e.schemaTotal = 0
+                if ($null -eq $e.schemaTotal) { $e.schemaTotal = 0 }
             }
-            if ($null -eq $e.achieved) { $e.achieved = 0 }
+            # Keep previous achieved if we had one; otherwise leave $null (progress unknown)
         }
         $e.lastCheck = ([DateTime]::UtcNow).ToString('o')
         $script:Cache.games[$ck] = $e
     }
-    $has = ($e.schemaTotal -gt 0)
-    $incomplete = $has -and ($e.achieved -lt $e.schemaTotal)
-    return @{ Has = $has; Incomplete = $incomplete; Schema = $e.schemaTotal; Achieved = $e.achieved }
+    $st = $null
+    $ach = $null
+    try { if ($null -ne $e.schemaTotal) { $st = [int]$e.schemaTotal } } catch {}
+    try { if ($null -ne $e.achieved) { $ach = [int]$e.achieved } } catch {}
+    $has = ($null -ne $st -and $st -gt 0)
+    # Incomplete only when we know real player progress AND it is below total
+    $incomplete = $has -and ($null -ne $ach) -and ($ach -lt $st)
+    return @{ Has = $has; Incomplete = $incomplete; Schema = $st; Achieved = $ach; ProgressKnown = ($null -ne $ach) }
 }
 
 function Format-EtaSeconds([int]$sec) {
@@ -947,12 +988,28 @@ function Show-EtaIfDue {
     # Repeat ETA + hotkeys every 5 minutes (and on first call)
     if (-not $script:LastEtaShown) {
         Show-EtaAndHotkeys
+        Maybe-RefreshHtmlReport
         return
     }
     $mins = ([DateTime]::UtcNow - $script:LastEtaShown).TotalMinutes
     if ($mins -ge 5) {
         Show-EtaAndHotkeys
+        Maybe-RefreshHtmlReport
     }
+}
+
+function Maybe-RefreshHtmlReport {
+    # Soft live report for LAN viewers: rewrite HTML at most every 5 minutes during tasks
+    try {
+        if ([string]::IsNullOrWhiteSpace([string]$script:OperationMode)) { return }
+        $now = [DateTime]::UtcNow
+        if ($null -ne $script:LastHtmlRefresh) {
+            if (($now - $script:LastHtmlRefresh).TotalMinutes -lt 5) { return }
+        }
+        $script:LastHtmlRefresh = $now
+        Save-StatusJson
+        $null = Generate-HtmlReport
+    } catch {}
 }
 
 function Test-IsBack([string]$InputText) {
@@ -960,11 +1017,63 @@ function Test-IsBack([string]$InputText) {
     return ($InputText.Trim() -match '^(?i)b$')
 }
 
+
 function Get-ConfiguredHttpPort {
     $port = 6996
     try { $port = [int]$script:Settings.StatsHttpPort } catch {}
     if ($port -lt 1 -or $port -gt 65535) { $port = 6996 }
     return $port
+}
+
+function Get-StatusFilePath {
+    try {
+        $n = [string]$script:Settings.StatusFile
+        if ([string]::IsNullOrWhiteSpace($n)) { $n = 'asf_manager_status.json' }
+        return (Join-Path $scriptDir $n)
+    } catch {
+        return (Join-Path $scriptDir 'asf_manager_status.json')
+    }
+}
+
+function Set-ActivityStatus {
+    param(
+        [string]$State = 'Idle',
+        [string]$Detail = ''
+    )
+    if ([string]::IsNullOrWhiteSpace($State)) { $State = 'Idle' }
+    $script:ActivityState = $State
+    $script:ActivityDetail = [string]$Detail
+    $script:ActivityUpdated = (Get-Date).ToUniversalTime().ToString('o')
+    Save-StatusJson
+}
+
+function Save-StatusJson {
+    try {
+        $botName = ''
+        try { $botName = [string](Get-ActiveBotName) } catch { $botName = '' }
+        $state = [string]$script:ActivityState
+        if ([string]::IsNullOrWhiteSpace($state)) { $state = 'Idle' }
+        $detail = [string]$script:ActivityDetail
+        $mode = [string]$script:OperationMode
+        $text = $state
+        if ($state -eq 'Idle' -or [string]::IsNullOrWhiteSpace($mode)) {
+            $text = 'Idle - no active task'
+        } else {
+            $text = $state
+            if (-not [string]::IsNullOrWhiteSpace($detail)) { $text = '{0}: {1}' -f $state, $detail }
+            elseif (-not [string]::IsNullOrWhiteSpace($botName)) { $text = '{0} ({1})' -f $state, $botName }
+        }
+        $obj = [ordered]@{
+            state   = $state
+            detail  = $detail
+            bot     = $botName
+            mode    = $mode
+            text    = $text
+            updated = [string]$script:ActivityUpdated
+        }
+        $path = Get-StatusFilePath
+        [System.IO.File]::WriteAllText($path, ($obj | ConvertTo-Json -Compress), (New-Object System.Text.UTF8Encoding $false))
+    } catch {}
 }
 
 function Read-HostAllowBack([string]$Prompt) {
@@ -982,12 +1091,270 @@ function Pause-AfterAction {
         $script:WentBack = $false
         return
     }
+    if ($script:RemoteSkipPause) {
+        $script:RemoteSkipPause = $false
+        return
+    }
     Read-Host 'Press Enter to return to menu'
 }
 
 
+function Get-RemoteCmdDir {
+    $n = 'remote_cmds'
+    try {
+        if ($script:Settings.RemoteCmdDir) { $n = [string]$script:Settings.RemoteCmdDir }
+    } catch {}
+    $dir = Join-Path $scriptDir $n
+    if (-not (Test-Path -LiteralPath $dir)) {
+        try { New-Item -ItemType Directory -Path $dir -Force | Out-Null } catch {}
+    }
+    return $dir
+}
+
+function Write-RemoteCmdResult([string]$CmdPath, [string]$Status, [string]$Message) {
+    try {
+        $obj = @{
+            status  = $Status
+            message = $Message
+            doneAt  = (Get-Date).ToUniversalTime().ToString('o')
+        }
+        $resultPath = $CmdPath + '.result.json'
+        [System.IO.File]::WriteAllText($resultPath, ($obj | ConvertTo-Json -Compress), (New-Object System.Text.UTF8Encoding $false))
+    } catch {}
+    try { Remove-Item -LiteralPath $CmdPath -Force -ErrorAction SilentlyContinue } catch {}
+}
+
+
+function Limit-RemoteString([string]$Text, [int]$MaxLen = 500) {
+    if ($null -eq $Text) { return '' }
+    $s = [string]$Text
+    if ($s.Length -gt $MaxLen) { $s = $s.Substring(0, $MaxLen) }
+    return $s
+}
+
+function Get-SafeRemoteSeconds([string]$Raw) {
+    # Returns $null if empty/invalid (caller uses config default). Never throws.
+    if ([string]::IsNullOrWhiteSpace($Raw)) { return $null }
+    $s = ($Raw.Trim())
+    if ($s -notmatch '^\d{1,7}$') { return $null }
+    $n = 0
+    if (-not [int]::TryParse($s, [ref]$n)) { return $null }
+    $min = 1
+    try { $min = [int]$script:Settings.MinSafePlaySeconds } catch { $min = 5 }
+    if ($min -lt 1) { $min = 1 }
+    $max = 604800  # 7 days hard cap
+    if ($n -lt $min) { $n = $min }
+    if ($n -gt $max) { $n = $max }
+    return $n
+}
+
+function Get-SafeRemoteAppIdList([string]$Raw) {
+    # Only pure numeric AppIDs. Drops letters, paths, script junk.
+    $out = New-Object System.Collections.Generic.List[string]
+    if ([string]::IsNullOrWhiteSpace($Raw)) { return @() }
+    $s = Limit-RemoteString $Raw 2000
+    foreach ($part in $s.Split(@(',', ';', ' ', '|', "`t"), [System.StringSplitOptions]::RemoveEmptyEntries)) {
+        $p = $part.Trim()
+        if ($p -match '^\d{1,10}$') {
+            if ($out -notcontains $p) { [void]$out.Add($p) }
+        }
+        if ($out.Count -ge 500) { break }
+    }
+    return @($out)
+}
+
+function Test-SafeBotName([string]$Name) {
+    if ([string]::IsNullOrWhiteSpace($Name)) { return $false }
+    $n = $Name.Trim()
+    if ($n.Length -gt 64) { return $false }
+    # ASF bot names are plain tokens - reject path/shell metacharacters
+    return ($n -match '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
+}
+
+function Process-RemoteCommands {
+    param([switch]$AllowStartTasks)
+    $dir = Get-RemoteCmdDir
+    if (-not (Test-Path -LiteralPath $dir)) { return }
+    $files = @(Get-ChildItem -LiteralPath $dir -Filter '*.cmd.json' -File -ErrorAction SilentlyContinue | Sort-Object Name)
+    foreach ($f in $files) {
+        $cmd = $null
+        try {
+            $cmd = Get-Content -LiteralPath $f.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
+        } catch {
+            try { Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue } catch {}
+            continue
+        }
+        $action = ''
+        try { $action = ([string]$cmd.action).Trim().ToLowerInvariant() } catch {}
+        $arg = ''
+        try { $arg = [string]$cmd.arg } catch {}
+        if ([string]::IsNullOrWhiteSpace($action)) {
+            Write-RemoteCmdResult $f.FullName 'error' 'Empty action'
+            continue
+        }
+
+        # Always-allowed control while a task runs
+        if ($action -eq 'pause') {
+            if (-not $script:Paused) {
+                $script:Paused = $true
+                $script:PauseStarted = [DateTime]::UtcNow
+                Write-Host '>>> REMOTE PAUSE' -ForegroundColor Red
+                try { Pause-PlayingKeepResume } catch {}
+                Set-ActivityStatus -State 'Paused' -Detail 'remote'
+            }
+            Write-RemoteCmdResult $f.FullName 'ok' 'Paused'
+            continue
+        }
+        if ($action -eq 'resume') {
+            if ($script:Paused) {
+                if ($script:PauseStarted) {
+                    $pauseDur = [DateTime]::UtcNow - $script:PauseStarted
+                    $script:PausedTime += $pauseDur
+                    if ($script:FarmEndTime) { $script:FarmEndTime = $script:FarmEndTime.Add($pauseDur) }
+                    $script:PauseStarted = $null
+                }
+                $script:Paused = $false
+                Write-Host '>>> REMOTE RESUME' -ForegroundColor Green
+                try {
+                    if ($script:ResumePlayCommand -and $script:ResumePlayBots) {
+                        Start-PlayingBots -bots $script:ResumePlayBots -appList $script:ResumePlayCommand
+                    }
+                } catch {}
+            }
+            Write-RemoteCmdResult $f.FullName 'ok' 'Resumed'
+            continue
+        }
+        if ($action -eq 'stop') {
+            $script:StopRequested = $true
+            $script:Paused = $false
+            Write-Host '>>> REMOTE STOP' -ForegroundColor Red
+            try { Stop-AllPlaying } catch {}
+            try { Reset-BotState (Get-ActiveBotName) } catch {}
+            Write-RemoteCmdResult $f.FullName 'ok' 'Stop requested'
+            continue
+        }
+        if ($action -eq 'refresh') {
+            try {
+                Save-StatusJson
+                $null = Generate-HtmlReport
+                Write-RemoteCmdResult $f.FullName 'ok' 'Report refreshed'
+            } catch {
+                Write-RemoteCmdResult $f.FullName 'error' $_.Exception.Message
+            }
+            continue
+        }
+        if ($action -eq 'set_bot') {
+            $name = (Limit-RemoteString $arg 64).Trim()
+            if (-not (Test-SafeBotName $name)) {
+                Write-RemoteCmdResult $f.FullName 'error' 'Invalid bot name'
+                continue
+            }
+            $found = $false
+            Ensure-BotStorage
+            for ($i = 0; $i -lt $script:Bots.Count; $i++) {
+                if ([string]$script:Bots[$i].Name -eq $name) {
+                    $script:ActiveBotIndex = $i
+                    Save-Config
+                    Save-StatusJson
+                    Write-Host ('>>> REMOTE active bot: {0}' -f $name) -ForegroundColor Cyan
+                    $found = $true
+                    break
+                }
+            }
+            if ($found) { Write-RemoteCmdResult $f.FullName 'ok' ('Active bot: {0}' -f $name) }
+            else { Write-RemoteCmdResult $f.FullName 'error' ('Bot not found: {0}' -f $name) }
+            continue
+        }
+
+        # Start tasks only when idle (no active OperationMode) and allowed
+        if (-not $AllowStartTasks) {
+            Write-RemoteCmdResult $f.FullName 'busy' 'Script is busy. Use Pause/Resume/Stop or wait for idle.'
+            continue
+        }
+        if (-not [string]::IsNullOrWhiteSpace([string]$script:OperationMode)) {
+            Write-RemoteCmdResult $f.FullName 'busy' ('Busy: {0}' -f $script:OperationMode)
+            continue
+        }
+
+        switch ($action) {
+            'scan' {
+                $script:RemoteFarmSeconds = $null
+                $script:RemoteMenuArgs = $null
+                $script:RemoteMenuChoice = '1'
+                $script:RemoteAutoConfirm = $true
+                $script:RemoteSkipPause = $true
+                Write-RemoteCmdResult $f.FullName 'ok' 'Queued: Scan library'
+            }
+            'unlock_incomplete' {
+                $script:RemoteFarmSeconds = $null
+                $script:RemoteMenuArgs = $null
+                $script:RemoteMenuChoice = '2'
+                $script:RemoteAutoConfirm = $true
+                $script:RemoteSkipPause = $true
+                Write-RemoteCmdResult $f.FullName 'ok' 'Queued: Unlock incomplete'
+            }
+            'unlock_all' {
+                $script:RemoteFarmSeconds = $null
+                $script:RemoteMenuArgs = $null
+                $script:RemoteMenuChoice = '4'
+                $script:RemoteAutoConfirm = $true
+                $script:RemoteSkipPause = $true
+                Write-RemoteCmdResult $f.FullName 'ok' 'Queued: Unlock all'
+            }
+            'farm_library' {
+                # Time field is ONLY for farm. Empty/invalid -> config default. Never affects achievements.
+                $script:RemoteFarmSeconds = Get-SafeRemoteSeconds $arg
+                $script:RemoteMenuArgs = $null
+                $script:RemoteMenuChoice = '6'
+                $script:RemoteAutoConfirm = $true
+                $script:RemoteSkipPause = $true
+                Write-RemoteCmdResult $f.FullName 'ok' ('Queued: Farm ALL library' + $(if ($null -ne $script:RemoteFarmSeconds) { ' ({0}s/chunk)' -f $script:RemoteFarmSeconds } else { ' (default duration)' }))
+            }
+            'unlock_appids' {
+                # Achievements: ignore farm seconds entirely. Only pure AppIDs.
+                $ids = Get-SafeRemoteAppIdList $arg
+                if ($ids.Count -eq 0) {
+                    Write-RemoteCmdResult $f.FullName 'error' 'No valid AppIDs (digits only, comma-separated)'
+                    break
+                }
+                $script:RemoteFarmSeconds = $null
+                $script:RemoteMenuArgs = ($ids -join ',')
+                $script:RemoteMenuChoice = '3'
+                $script:RemoteAutoConfirm = $true
+                $script:RemoteSkipPause = $true
+                Write-RemoteCmdResult $f.FullName 'ok' ('Queued: Unlock AppIDs {0}' -f ($ids -join ','))
+            }
+            'farm_appids' {
+                # arg: "730,570" or "730,570|3600". Junk seconds ignored -> default duration.
+                $script:RemoteFarmSeconds = $null
+                $appPart = [string]$arg
+                if ($arg -match '^(.*)\|([^|]+)$') {
+                    $appPart = $Matches[1]
+                    $script:RemoteFarmSeconds = Get-SafeRemoteSeconds $Matches[2]
+                }
+                $ids = Get-SafeRemoteAppIdList $appPart
+                if ($ids.Count -eq 0) {
+                    Write-RemoteCmdResult $f.FullName 'error' 'No valid AppIDs (digits only, comma-separated)'
+                    break
+                }
+                $script:RemoteMenuArgs = ($ids -join ',')
+                $script:RemoteMenuChoice = '5'
+                $script:RemoteAutoConfirm = $true
+                $script:RemoteSkipPause = $true
+                Write-RemoteCmdResult $f.FullName 'ok' ('Queued: Farm AppIDs {0}' -f ($ids -join ','))
+            }
+            default {
+                Write-RemoteCmdResult $f.FullName 'error' ('Unknown action: {0}' -f $action)
+            }
+        }
+    }
+}
+
+
+
 
 function Process-Hotkeys {
+    try { Process-RemoteCommands } catch {}
     while ([Console]::KeyAvailable) {
         $key = [Console]::ReadKey($true)
         switch ($key.Key) {
@@ -1084,27 +1451,55 @@ function Scan-LibraryForBot($bot) {
     try { $saveEvery = [int]$script:Settings.ScanCacheSaveEvery } catch {}
     if ($saveEvery -lt 10) { $saveEvery = 10 }
 
+    $script:StopRequested = $false
+    $script:Paused = $false
+    $script:PausedTime = [TimeSpan]::Zero
+    $script:ProcessStartTime = [DateTime]::UtcNow
+    $script:LastEtaShown = $null
+    $script:OperationMode = 'scan'
+    $script:TotalTargets = [Math]::Max(1, $all.Count)
+    $script:ProcessedCount = 0
+    $script:WorkSeconds = 0
+    Set-ActivityStatus -State 'Scan library' -Detail ('bot {0}, {1} apps' -f $bot.Name, $all.Count)
+    Show-EtaAndHotkeys
+
     $i = 0
-    foreach ($appid in $all) {
-        if ($script:StopRequested) { break }
-        Process-Hotkeys
-        $i++
-        if ($i % 40 -eq 0) {
-            Write-Status ('  Checked {0} / {1}... (incomplete so far: {2})' -f $i, $all.Count, $incomplete.Count) 'DarkGray'
+    try {
+        foreach ($appid in $all) {
+            if ($script:StopRequested) { break }
+            Process-Hotkeys
+            Show-EtaIfDue
+            $i++
+            $script:ProcessedCount = $i
+            if ($i % 40 -eq 0) {
+                Write-Status ('  Checked {0} / {1}... (incomplete so far: {2})' -f $i, $all.Count, $incomplete.Count) 'DarkGray'
+            }
+            if (($i % $saveEvery) -eq 0) {
+                Save-Cache
+                Save-StatusJson
+            }
+            if ($appid -in $blacklist) { $stats.Skipped++; continue }
+            $ssTag = '{0}|{1}' -f $bot.SteamId64, $appid
+            if ($ssTag -in $serverside) { $stats.Skipped++; continue }
+            $itemStart = [DateTime]::UtcNow
+            $st = Get-GameStatus $bot $appid -Force $false
+            $script:WorkSeconds += ([DateTime]::UtcNow - $itemStart).TotalSeconds
+            if (-not $st.Has) { $stats.NoAch++; continue }
+            if ($st.Incomplete) {
+                $stats.Incomplete++
+                $incomplete.Add($appid)
+            } elseif ($st.ProgressKnown) {
+                $stats.Full++
+            } else {
+                # Has schema but no reliable player progress - skip (not incomplete, not 100%)
+                $stats.Skipped++
+            }
         }
-        if (($i % $saveEvery) -eq 0) { Save-Cache }
-        if ($appid -in $blacklist) { $stats.Skipped++; continue }
-        $ssTag = '{0}|{1}' -f $bot.SteamId64, $appid
-        if ($ssTag -in $serverside) { $stats.Skipped++; continue }
-        # Never force-refresh entire library - rely on cache TTL inside Get-GameStatus
-        $st = Get-GameStatus $bot $appid -Force $false
-        if (-not $st.Has) { $stats.NoAch++; continue }
-        if ($st.Incomplete) {
-            $stats.Incomplete++
-            $incomplete.Add($appid)
-        } else {
-            $stats.Full++
-        }
+    }
+    finally {
+        $script:OperationMode = ''
+        $script:FarmEndTime = $null
+        Set-ActivityStatus -State 'Idle' -Detail ''
     }
     Save-Cache
     $list = $incomplete.ToArray()
@@ -1140,6 +1535,7 @@ function Do-UnlockForBot {
     if ($withPlay -eq $true -or [string]$withPlay -match '^(1|true|yes)$') { $doPlay = $true }
 
     $script:OperationMode = 'unlock'
+    Set-ActivityStatus -State 'Unlock achievements' -Detail ('bot {0}, {1} games' -f $bot.Name, $targetList.Count)
     $script:TotalTargets = $targetList.Count
     $script:CurrentIndex = 0
     $script:ProcessedCount = 0
@@ -1236,6 +1632,7 @@ function Do-UnlockForBot {
         $script:OperationMode = ''
         $script:FarmEndTime = $null
         $script:TotalEstimateSeconds = 0
+        Set-ActivityStatus -State 'Idle' -Detail ''
     }
     Write-Status ('Bot {0} done. Success: {1} | Failed: {2}' -f $bot.Name, $script:SessionSuccess, $script:SessionFailed) 'Cyan'
 }
@@ -1295,11 +1692,13 @@ function Do-PlayFarmForBots {
     # Whole-operation ETA estimate
     if ($isChunked) {
         $script:OperationMode = 'farm_chunk'
+        Set-ActivityStatus -State 'Farm library' -Detail 'safe chunks'
         $size = $script:FarmChunkSize
         $numChunks = [int][Math]::Ceiling($targetList.Count / [double]$size)
         $script:TotalEstimateSeconds = ($numChunks * $PlaySeconds) + ([Math]::Max(0, $numChunks - 1) * $script:FarmChunkPause)
     } else {
         $script:OperationMode = 'farm_single'
+        Set-ActivityStatus -State 'Farm playtime' -Detail 'selected AppIDs'
         $script:TotalEstimateSeconds = $PlaySeconds
     }
 
@@ -1381,6 +1780,7 @@ function Do-PlayFarmForBots {
         $script:TotalEstimateSeconds = 0
         $script:ResumePlayCommand = $null
         $script:ResumePlayBots = $null
+        Set-ActivityStatus -State 'Idle' -Detail ''
     }
     Write-Status 'Play/Farm finished. Bot reset done.' 'Green'
 }
@@ -1727,6 +2127,7 @@ function Do-InventorySnapshot {
 
     Write-Status ''
     Write-Status ('=== Inventory Snapshot for {0} ===' -f $bot.Name) 'Cyan'
+    Set-ActivityStatus -State 'Inventory snapshot' -Detail ('bot {0}' -f $bot.Name)
     Write-Status 'Only marketable items are priced. Non-marketable items are skipped.' 'DarkGray'
     Write-Status 'If a game has no items (or inventory is private) you will see a notification.' 'DarkGray'
     Write-Status 'Market median can be lower than min listing price - this is normal.' 'DarkGray'
@@ -2009,6 +2410,7 @@ function Do-InventorySnapshot {
     $lines | Set-Content -Path $file -Encoding UTF8
 
     Write-Status ''
+    Set-ActivityStatus -State 'Idle' -Detail ''
     Write-Status ('Saved: {0}' -f $file) 'Green'
     Write-Status ('TOTAL median: {0:N2} {1}' -f $totalUser, $currencyName) 'Cyan'
 }
@@ -2068,22 +2470,25 @@ function Test-StatsHttpServerRunning {
 }
 
 function Start-StatsHttpServer {
-    # Background job + TcpListener on 0.0.0.0:port (localhost + LAN, no admin)
+    # Background job: HTML + status.json + /api/command (remote control queue)
     if (-not (Test-StatsHttpEnabled)) { return $false }
 
-    $port = 6996
-    try { $port = [int]$script:Settings.StatsHttpPort } catch {}
-    if ($port -lt 1 -or $port -gt 65535) { $port = 6996 }
+    $port = Get-ConfiguredHttpPort
     $script:StatsHttpPort = $port
     $htmlPath = Get-Path 'HtmlReportFile'
+    $statusPath = Get-StatusFilePath
+    $cmdDir = Get-RemoteCmdDir
 
     if (Test-StatsHttpServerRunning) { return $true }
     Stop-StatsHttpServer
 
     $serverScript = {
-        param([string]$FilePath, [int]$ListenPort)
+        param([string]$HtmlFilePath, [string]$StatusFilePath, [string]$CmdDir, [int]$ListenPort)
         $listener = $null
         try {
+            if (-not (Test-Path -LiteralPath $CmdDir)) {
+                New-Item -ItemType Directory -Path $CmdDir -Force | Out-Null
+            }
             $listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Any, $ListenPort)
             $listener.Server.SetSocketOption(
                 [System.Net.Sockets.SocketOptionLevel]::Socket,
@@ -2094,35 +2499,153 @@ function Start-StatsHttpServer {
             while ($true) {
                 try {
                     if (-not $listener.Pending()) {
-                        Start-Sleep -Milliseconds 150
+                        Start-Sleep -Milliseconds 120
                         continue
                     }
                     $client = $listener.AcceptTcpClient()
                     try {
-                        $client.ReceiveTimeout = 8000
+                        $client.ReceiveTimeout = 10000
                         $client.SendTimeout = 15000
                         $stream = $client.GetStream()
+                        $ms = New-Object System.IO.MemoryStream
                         $buf = New-Object byte[] 4096
-                        $null = $stream.Read($buf, 0, $buf.Length)
+                        Start-Sleep -Milliseconds 30
+                        while ($stream.DataAvailable -or $ms.Length -eq 0) {
+                            if (-not $stream.DataAvailable -and $ms.Length -gt 0) { break }
+                            $read = $stream.Read($buf, 0, $buf.Length)
+                            if ($read -le 0) { break }
+                            $ms.Write($buf, 0, $read)
+                            if ($ms.Length -gt 200000) { break }
+                            Start-Sleep -Milliseconds 15
+                            if (-not $stream.DataAvailable) { break }
+                        }
+                        $reqBytes = $ms.ToArray()
+                        $reqText = [System.Text.Encoding]::UTF8.GetString($reqBytes)
+                        $reqPath = '/'
+                        $method = 'GET'
+                        if ($reqText -match '^(GET|HEAD|POST)\s+(\S+)') {
+                            $method = $Matches[1]
+                            $reqPath = $Matches[2]
+                        }
+                        $pathOnly = $reqPath
+                        if ($pathOnly.Contains('?')) { $pathOnly = $pathOnly.Substring(0, $pathOnly.IndexOf('?')) }
 
                         $status = '200 OK'
-                        if (Test-Path -LiteralPath $FilePath) {
-                            $bodyBytes = [System.IO.File]::ReadAllBytes($FilePath)
-                        } else {
-                            $msg = '<!DOCTYPE html><html><body style="font-family:sans-serif;background:#111;color:#eee"><h1>Report not generated yet</h1><p>In the script open menu <b>H</b> first.</p></body></html>'
-                            $bodyBytes = [System.Text.Encoding]::UTF8.GetBytes($msg)
-                            $status = '404 Not Found'
+                        $contentType = 'text/html; charset=utf-8'
+                        $bodyBytes = [byte[]]@()
+
+                        $isStatus = ($pathOnly -match '(?i)/status\.json$|(?i)^/status/?$')
+                        $isApi = ($pathOnly -match '(?i)/api/command')
+                        $isApiResult = ($pathOnly -match '(?i)/api/result')
+
+                        if ($isApi -and ($method -eq 'POST' -or $method -eq 'GET')) {
+                            $contentType = 'application/json; charset=utf-8'
+                            $action = ''
+                            $arg = ''
+                            # Query string
+                            if ($reqPath -match '[?&]action=([^&]+)') {
+                                $action = [System.Uri]::UnescapeDataString($Matches[1])
+                            }
+                            if ($reqPath -match '[?&]arg=([^&]+)') {
+                                $arg = [System.Uri]::UnescapeDataString($Matches[1])
+                            }
+                            # Body JSON
+                            $bodyText = ''
+                            if ($reqText.Contains("`r`n`r`n")) {
+                                $bodyText = $reqText.Substring($reqText.IndexOf("`r`n`r`n") + 4)
+                            } elseif ($reqText.Contains("`n`n")) {
+                                $bodyText = $reqText.Substring($reqText.IndexOf("`n`n") + 2)
+                            }
+                            if (-not [string]::IsNullOrWhiteSpace($bodyText)) {
+                                try {
+                                    $j = $bodyText.Trim() | ConvertFrom-Json
+                                    if ($j.action) { $action = [string]$j.action }
+                                    if ($j.arg) { $arg = [string]$j.arg }
+                                } catch {}
+                            }
+                            $action = (($action + '').Trim().ToLowerInvariant())
+                            # Strip anything that is not a simple action token
+                            if ($action -notmatch '^[a-z_]{1,32}$') { $action = '' }
+                            if ($null -eq $arg) { $arg = '' }
+                            $arg = [string]$arg
+                            if ($arg.Length -gt 2000) { $arg = $arg.Substring(0, 2000) }
+                            # Allow only safe characters in arg (no quotes, $, `, paths tricks)
+                            $argSafe = New-Object System.Text.StringBuilder
+                            foreach ($ch in $arg.ToCharArray()) {
+                                $o = [int][char]$ch
+                                if ( ($ch -ge '0' -and $ch -le '9') -or
+                                     ($ch -ge 'A' -and $ch -le 'Z') -or
+                                     ($ch -ge 'a' -and $ch -le 'z') -or
+                                     $ch -eq ',' -or $ch -eq ';' -or $ch -eq ' ' -or $ch -eq '|' -or
+                                     $ch -eq '.' -or $ch -eq '_' -or $ch -eq '-' ) {
+                                    [void]$argSafe.Append($ch)
+                                }
+                            }
+                            $arg = $argSafe.ToString()
+                            $allowed = @(
+                                'pause','resume','stop','refresh','set_bot',
+                                'scan','unlock_incomplete','unlock_all','farm_library',
+                                'unlock_appids','farm_appids'
+                            )
+                            if ([string]::IsNullOrWhiteSpace($action) -or ($action -notin $allowed)) {
+                                $status = '400 Bad Request'
+                                $bodyBytes = [System.Text.Encoding]::UTF8.GetBytes(('{"ok":false,"error":"invalid action"}'))
+                            } else {
+                                $id = [guid]::NewGuid().ToString('N')
+                                $cmdObj = @{
+                                    id      = $id
+                                    action  = $action
+                                    arg     = $arg
+                                    created = (Get-Date).ToUniversalTime().ToString('o')
+                                }
+                                $cmdPath = Join-Path $CmdDir ($id + '.cmd.json')
+                                [System.IO.File]::WriteAllText($cmdPath, ($cmdObj | ConvertTo-Json -Compress), (New-Object System.Text.UTF8Encoding $false))
+                                $bodyBytes = [System.Text.Encoding]::UTF8.GetBytes(('{"ok":true,"id":"' + $id + '","action":"' + $action + '"}'))
+                            }
                         }
-                        $header = "HTTP/1.1 $status`r`nContent-Type: text/html; charset=utf-8`r`nContent-Length: $($bodyBytes.Length)`r`nConnection: close`r`nAccess-Control-Allow-Origin: *`r`nCache-Control: no-cache`r`n`r`n"
+                        elseif ($isApiResult) {
+                            $contentType = 'application/json; charset=utf-8'
+                            $id = ''
+                            if ($reqPath -match '[?&]id=([^&]+)') {
+                                $id = [System.Uri]::UnescapeDataString($Matches[1])
+                            }
+                            $resultPath = Join-Path $CmdDir ($id + '.cmd.json.result.json')
+                            if ($id -and (Test-Path -LiteralPath $resultPath)) {
+                                $bodyBytes = [System.IO.File]::ReadAllBytes($resultPath)
+                            } else {
+                                $bodyBytes = [System.Text.Encoding]::UTF8.GetBytes('{"status":"pending"}')
+                            }
+                        }
+                        elseif ($isStatus) {
+                            $contentType = 'application/json; charset=utf-8'
+                            if (Test-Path -LiteralPath $StatusFilePath) {
+                                $bodyBytes = [System.IO.File]::ReadAllBytes($StatusFilePath)
+                            } else {
+                                $bodyBytes = [System.Text.Encoding]::UTF8.GetBytes('{"state":"Idle","text":"Idle - no active task","detail":"","bot":"","mode":"","updated":""}')
+                            }
+                        }
+                        else {
+                            if (Test-Path -LiteralPath $HtmlFilePath) {
+                                $bodyBytes = [System.IO.File]::ReadAllBytes($HtmlFilePath)
+                            } else {
+                                $msg = '<!DOCTYPE html><html><body style="font-family:sans-serif;background:#111;color:#eee"><h1>Report not generated yet</h1><p>Open menu <b>H</b> in the script first.</p></body></html>'
+                                $bodyBytes = [System.Text.Encoding]::UTF8.GetBytes($msg)
+                                $status = '404 Not Found'
+                            }
+                        }
+
+                        $header = "HTTP/1.1 $status`r`nContent-Type: $contentType`r`nContent-Length: $($bodyBytes.Length)`r`nConnection: close`r`nAccess-Control-Allow-Origin: *`r`nAccess-Control-Allow-Methods: GET, POST, OPTIONS`r`nAccess-Control-Allow-Headers: Content-Type`r`nCache-Control: no-cache`r`n`r`n"
                         $headerBytes = [System.Text.Encoding]::ASCII.GetBytes($header)
                         $stream.Write($headerBytes, 0, $headerBytes.Length)
-                        $stream.Write($bodyBytes, 0, $bodyBytes.Length)
+                        if ($bodyBytes.Length -gt 0) {
+                            $stream.Write($bodyBytes, 0, $bodyBytes.Length)
+                        }
                         $stream.Flush()
                     } finally {
                         try { $client.Close() } catch {}
                     }
                 } catch {
-                    Start-Sleep -Milliseconds 50
+                    Start-Sleep -Milliseconds 40
                 }
             }
         } catch {
@@ -2133,7 +2656,7 @@ function Start-StatsHttpServer {
     }
 
     try {
-        $script:StatsHttpJob = Start-Job -Name 'ASFStatsHttp' -ScriptBlock $serverScript -ArgumentList $htmlPath, $port
+        $script:StatsHttpJob = Start-Job -Name 'ASFStatsHttp' -ScriptBlock $serverScript -ArgumentList $htmlPath, $statusPath, $cmdDir, $port
         Start-Sleep -Milliseconds 700
         if (-not (Test-StatsHttpServerRunning)) {
             Write-Status ('LAN stats server failed to start on port {0}.' -f $port) 'Red'
@@ -2172,6 +2695,7 @@ function Show-StatsHttpMenu {
         Write-Status ('Setting: {0}  |  Process: {1}' -f $state, $running) 'DarkGray'
         Write-Status '  1. Enable' 'Green'
         Write-Status '  2. Disable' 'Yellow'
+        Write-Status '  3. Change port' 'Cyan'
         Write-Status '  B. Back' 'DarkGray'
         $c = (Read-Host 'Choice').Trim()
         if (Test-IsBack $c) { $script:WentBack = $true; return }
@@ -2190,14 +2714,61 @@ function Show-StatsHttpMenu {
             } else {
                 Write-Status 'Server did not start now. Restart the script, then press H.' 'Yellow'
             }
-            return
+            continue
         }
         if ($c -eq '2') {
             $script:Settings.StatsHttpEnabled = $false
             Save-Config
             Stop-StatsHttpServer
             Write-Status 'LAN stats server: DISABLED. Port closed. HTML file still works locally.' 'Yellow'
-            return
+            continue
+        }
+        if ($c -eq '3') {
+            $cur = Get-ConfiguredHttpPort
+            Write-Status ('Current port: {0}' -f $cur) 'DarkGray'
+            Write-Status 'Enter new port (1-65535). Recommended: 1024-65535. Type B to cancel.' 'DarkGray'
+            $raw = (Read-Host 'New port').Trim()
+            if (Test-IsBack $raw) { continue }
+            $newPort = 0
+            if (-not [int]::TryParse($raw, [ref]$newPort) -or $newPort -lt 1 -or $newPort -gt 65535) {
+                Write-Status 'Invalid port. Must be a number from 1 to 65535.' 'Red'
+                continue
+            }
+            if ($newPort -lt 1024) {
+                Write-Status 'Warning: ports below 1024 may need admin rights and often fail.' 'Yellow'
+            }
+            if ($newPort -eq $cur) {
+                Write-Status 'Port unchanged.' 'DarkGray'
+                continue
+            }
+            # Always stop listener before changing port (safe even if disabled)
+            $wasEnabled = Test-StatsHttpEnabled
+            $wasRunning = Test-StatsHttpServerRunning
+            if ($wasRunning) {
+                Write-Status 'Stopping server on old port...' 'DarkGray'
+                Stop-StatsHttpServer
+                Start-Sleep -Milliseconds 400
+            }
+            $script:Settings.StatsHttpPort = $newPort
+            $script:StatsHttpPort = $newPort
+            Save-Config
+            Write-Status ('Port saved: {0}' -f $newPort) 'Green'
+            if ($wasEnabled) {
+                Write-Status 'LAN is enabled - starting server on the new port...' 'Cyan'
+                $ok = Start-StatsHttpServer
+                if ($ok) {
+                    Write-Status 'Server is listening:' 'Green'
+                    foreach ($u in (Get-StatsHttpUrls)) {
+                        Write-Status ('  {0}' -f $u) 'Cyan'
+                    }
+                } else {
+                    Write-Status 'Could not bind the new port in this session.' 'Yellow'
+                    Write-Status 'Fully restart the script, then open menu H (or K -> Enable).' 'Yellow'
+                }
+            } else {
+                Write-Status 'LAN is currently OFF. Enable it (option 1) when you need the server.' 'DarkGray'
+            }
+            continue
         }
         Write-Status 'Invalid choice.' 'Red'
     }
@@ -2236,11 +2807,13 @@ function Generate-HtmlReport {
             Name = [string]$b.Name
             SteamId64 = [string]$b.SteamId64
             Total = 0; Complete = 0; Incomplete = 0; Unknown = 0; Unlocked = 0
+            UnlockableLeft = 0
         }
     }
 
     $unlockedRows = New-Object System.Collections.Generic.List[string]
     $incompleteRows = New-Object System.Collections.Generic.List[string]
+    $incompleteByBot = @{}
 
     foreach ($key in @($script:Cache.games.Keys)) {
         $parts = $key -split ':', 2
@@ -2249,7 +2822,7 @@ function Generate-HtmlReport {
         $appid = $parts[1]
         $e = $script:Cache.games[$key]
         if (-not $perBot.ContainsKey($sid)) {
-            $perBot[$sid] = @{ Name = $sid; SteamId64 = $sid; Total = 0; Complete = 0; Incomplete = 0; Unknown = 0; Unlocked = 0 }
+            $perBot[$sid] = @{ Name = $sid; SteamId64 = $sid; Total = 0; Complete = 0; Incomplete = 0; Unknown = 0; Unlocked = 0; UnlockableLeft = 0 }
         }
         $perBot[$sid].Total++
         $st = $null
@@ -2257,9 +2830,15 @@ function Generate-HtmlReport {
         try { if ($null -ne $e.schemaTotal) { $st = [int]$e.schemaTotal } } catch {}
         try { if ($null -ne $e.achieved) { $ach = [int]$e.achieved } } catch {}
         $status = 'unknown'
+        $ssTag = '{0}|{1}' -f $sid, $appid
+        $isServerSide = ($ssTag -in $ssList) -or ($appid -in $ssList)
+        $isBlack = ($appid -in $blList)
         if ($null -ne $st -and $st -gt 0) {
             if ($null -ne $ach -and $ach -ge $st) { $status = 'complete'; $perBot[$sid].Complete++ }
-            elseif ($null -ne $ach -and $ach -lt $st) { $status = 'incomplete'; $perBot[$sid].Incomplete++ }
+            elseif ($null -ne $ach -and $ach -lt $st) {
+                $status = 'incomplete'
+                $perBot[$sid].Incomplete++
+            }
             else { $status = 'unknown'; $perBot[$sid].Unknown++ }
         } else {
             $perBot[$sid].Unknown++
@@ -2270,8 +2849,13 @@ function Generate-HtmlReport {
                 ($perBot[$sid].Name), $appid, $e.lastUnlock, $status, $ach, $st))
         }
         if ($status -eq 'incomplete') {
-            $incompleteRows.Add(('<tr><td>{0}</td><td>{1}</td><td>{2}/{3}</td><td>{4}</td></tr>' -f `
-                ($perBot[$sid].Name), $appid, $ach, $st, $e.lastCheck))
+            $row = ('<tr><td>{0}</td><td>{1}/{2}</td><td>{3}</td></tr>' -f $appid, $ach, $st, $e.lastCheck)
+            $incompleteRows.Add($row)
+            $bn = [string]$perBot[$sid].Name
+            if (-not $incompleteByBot.ContainsKey($bn)) {
+                $incompleteByBot[$bn] = New-Object System.Collections.Generic.List[string]
+            }
+            [void]$incompleteByBot[$bn].Add($row)
         }
     }
 
@@ -2310,6 +2894,37 @@ function Generate-HtmlReport {
         $incSection.Add(('<h3>{0} - {1} AppIDs</h3><p class="muted">{2}</p>' -f $b.Name, $ids.Count, (($ids | Select-Object -First 40) -join ', ')))
     }
 
+    # Can unlock now = remaining achievements for games that Unlock incomplete would process:
+    # incomplete_{bot}.txt minus blacklist minus server-side, using cache progress (schemaTotal - achieved).
+    foreach ($b in $bots) {
+        $sid = [string]$b.SteamId64
+        if (-not $perBot.ContainsKey($sid)) { continue }
+        $perBot[$sid].UnlockableLeft = 0
+        $incPath = Join-Path $scriptDir ('incomplete_{0}.txt' -f $b.Name)
+        $ids = Load-IdList $incPath
+        foreach ($appid in $ids) {
+            if ($appid -in $blList) { continue }
+            $ssTag = '{0}|{1}' -f $sid, $appid
+            if (($ssTag -in $ssList) -or ($appid -in $ssList)) { continue }
+            $ck = Get-CacheKey $sid $appid
+            if (-not $script:Cache.games.ContainsKey($ck)) { continue }
+            $e = $script:Cache.games[$ck]
+            $st = $null
+            $ach = $null
+            try { if ($null -ne $e.schemaTotal) { $st = [int]$e.schemaTotal } } catch {}
+            try { if ($null -ne $e.achieved) { $ach = [int]$e.achieved } } catch {}
+            # Only count when player progress is known (achieved not null). Never invent 0/N.
+            if ($null -eq $st -or $st -le 0) { continue }
+            if ($null -eq $ach) { continue }
+            if ($ach -lt 0) { $ach = 0 }
+            if ($ach -gt $st) { $ach = $st }
+            $left = $st - $ach
+            if ($left -gt 0) {
+                $perBot[$sid].UnlockableLeft += $left
+            }
+        }
+    }
+
     $botCards = New-Object System.Collections.Generic.List[string]
     foreach ($sid in $perBot.Keys) {
         $p = $perBot[$sid]
@@ -2317,7 +2932,10 @@ function Generate-HtmlReport {
         $card = '<div class="card"><h3>{0}</h3><p class="muted">SteamID64: {1}</p><ul>' -f $safeName, $p.SteamId64
         $card += ('<li>Games in cache: <b>{0}</b></li>' -f $p.Total)
         $card += ('<li>100% complete: <b class="ok">{0}</b></li>' -f $p.Complete)
-        $card += ('<li>Incomplete: <b class="warn">{0}</b></li>' -f $p.Incomplete)
+        $card += ('<li>Incomplete games: <b class="warn">{0}</b></li>' -f $p.Incomplete)
+        $ul = 0
+        try { $ul = [int]$p.UnlockableLeft } catch { $ul = 0 }
+        $card += ('<li>Can unlock now: <b class="warn">{0}</b></li>' -f $ul)
         $card += ('<li>Unknown / no schema: <b>{0}</b></li>' -f $p.Unknown)
         $card += ('<li>Recorded unlocks: <b class="ok">{0}</b></li>' -f $p.Unlocked)
         $card += '</ul></div>'
@@ -2327,12 +2945,58 @@ function Generate-HtmlReport {
         [void]$botCards.Add('<p class="muted">No bots / cache empty. Run Scan library first.</p>')
     }
 
+    $incompleteSpoilers = New-Object System.Collections.Generic.List[string]
+    if ($incompleteByBot.Count -eq 0) {
+        [void]$incompleteSpoilers.Add('<p class="muted">None</p>')
+    } else {
+        foreach ($bn in ($incompleteByBot.Keys | Sort-Object)) {
+            $rows = $incompleteByBot[$bn]
+            $safeBn = ([string]$bn) -replace '[<>&"]', ''
+            $block = '<details class="spoiler"><summary><b>{0}</b> - {1} incomplete game(s)</summary>' -f $safeBn, $rows.Count
+            $block += '<table><tr><th>AppID</th><th>Progress</th><th>Last check</th></tr>'
+            $block += (($rows | Select-Object -First 500) -join "`n")
+            $block += '</table></details>'
+            [void]$incompleteSpoilers.Add($block)
+        }
+    }
+
+    # Live activity text for offline snapshot
+    Save-StatusJson
+    $activityText = 'Idle - no active task'
+    try {
+        if (-not [string]::IsNullOrWhiteSpace([string]$script:ActivityState) -and [string]$script:ActivityState -ne 'Idle') {
+            $activityText = [string]$script:ActivityState
+            if (-not [string]::IsNullOrWhiteSpace([string]$script:ActivityDetail)) {
+                $activityText = '{0}: {1}' -f $script:ActivityState, $script:ActivityDetail
+            }
+        } elseif (Test-Path (Get-StatusFilePath)) {
+            $sj = Get-Content -Path (Get-StatusFilePath) -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($sj.text) { $activityText = [string]$sj.text }
+        }
+    } catch {}
+    $activityTextSafe = ($activityText -replace '[<>&"]', '')
+    $activeBotName = ''
+    try { $activeBotName = [string](Get-ActiveBotName) } catch { $activeBotName = '-' }
+    if ([string]::IsNullOrWhiteSpace($activeBotName)) { $activeBotName = '-' }
+    $activeBotSafe = ($activeBotName -replace '[<>&"]', '')
+    $botOptions = New-Object System.Collections.Generic.List[string]
+    foreach ($b in $bots) {
+        $bn = ([string]$b.Name) -replace '[<>&"]', ''
+        $sel = ''
+        if ($bn -eq $activeBotSafe) { $sel = ' selected' }
+        [void]$botOptions.Add(('<option value="{0}"{1}>{0}</option>' -f $bn, $sel))
+    }
+    $botOptionsHtml = ($botOptions -join '')
+    $remoteEnabled = $httpEnabled
+
     $html = @"
+
 <!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width, initial-scale=1"/>
+<meta http-equiv="refresh" content="120"/>
 <title>ASF Manager Stats</title>
 <style>
   :root { --bg:#0f1419; --card:#1a2332; --text:#e7ecf3; --muted:#8b9bb4; --ok:#3dd68c; --warn:#f5a524; --bad:#f76c6c; --line:#2a3548; }
@@ -2356,7 +3020,24 @@ function Generate-HtmlReport {
   th,td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--line); }
   th { color:var(--muted); font-weight:600; }
   .tag { display:inline-block; background:var(--card); border:1px solid var(--line); border-radius:999px; padding:4px 10px; margin:4px 6px 0 0; font-size:12px; }
+  .spoiler { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:10px 12px; margin:10px 0; }
+  .active-bot-line { margin-top:10px; color:var(--ok); font-size:13px; }
+  .active-bot-line b { color:var(--ok); }
+  .spoiler summary { cursor:pointer; user-select:none; }
+  .spoiler table { margin-top:10px; }
   footer { padding:16px 28px 32px; color:var(--muted); font-size:12px; }
+  .ctrl { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px 16px; margin:18px 0 8px; }
+  .ctrl h2 { margin:0 0 8px; border:none; padding:0; font-size:16px; }
+  .ctrl .row { display:flex; flex-wrap:wrap; gap:8px; margin:8px 0; align-items:center; }
+  .ctrl button, .ctrl select, .ctrl input {
+    background:#121a24; color:var(--text); border:1px solid var(--line);
+    border-radius:8px; padding:8px 12px; font-size:13px; cursor:pointer;
+  }
+  .ctrl button:hover { border-color:#3d8bfd; }
+  .ctrl button.danger { border-color:var(--bad); color:#ffb4b4; }
+  .ctrl button.ok { border-color:var(--ok); color:#b6f5d0; }
+  .ctrl .note { color:var(--muted); font-size:12px; line-height:1.45; }
+  #cmdOut { margin-top:8px; font-size:12px; color:var(--muted); min-height:1.2em; }
 </style>
 </head>
 <body>
@@ -2368,7 +3049,7 @@ function Generate-HtmlReport {
     </div>
     <div class="gh-box">
       <a class="gh" href="https://github.com/HongHu6996/ASFSteamAchievementsUnlocker" target="_blank" rel="noopener noreferrer">GitHub</a>
-$(if ($httpEnabled -and $primaryLan -ne '#') { "      <a class=`"gh gh-lan`" href=`"$primaryLan`" target=`"_blank`" rel=`"noopener noreferrer`">LAN stats :6996</a>`n" } else { "      <span class=`"gh gh-lan`">LAN server off</span>`n" })    </div>
+$(if ($httpEnabled -and $primaryLan -ne '#') { "      <a class=`"gh gh-lan`" href=`"$primaryLan`" target=`"_blank`" rel=`"noopener noreferrer`">LAN stats :{0}</a>`n" -f (Get-ConfiguredHttpPort) } else { "      <span class=`"gh gh-lan`">LAN server off</span>`n" })    </div>
   </div>
   <div style="margin-top:10px">
     <span class="tag">Bots: $($bots.Count)</span>
@@ -2376,19 +3057,143 @@ $(if ($httpEnabled -and $primaryLan -ne '#') { "      <a class=`"gh gh-lan`" hre
     <span class="tag">Blacklist: $($blList.Count)</span>
     <span class="tag">Server-side: $($ssList.Count)</span>
     <span class="tag">Fail keys: $($script:FailCounts.Count)</span>
+    <span id="activityTag" class="tag">Active: $activityTextSafe</span>
   </div>
+  <div class="active-bot-line">Active bot: <b id="activeBotName">$activeBotSafe</b></div>
 </header>
+<script>
+(function(){
+  var tag = document.getElementById('activityTag');
+  var botEl = document.getElementById('activeBotName');
+  if (!tag) return;
+  function apply(text, idle, bot) {
+    tag.textContent = 'Active: ' + (text || 'Idle - no active task');
+    tag.className = 'tag';
+    if (botEl && bot) botEl.textContent = bot;
+  }
+  function poll() {
+    // Works over LAN HTTP; for file:// falls back to snapshot text already in the page
+    fetch('status.json?ts=' + Date.now(), { cache: 'no-store' })
+      .then(function(r){ return r.ok ? r.json() : null; })
+      .then(function(j){
+        if (!j) return;
+        var text = j.text || j.state || 'Idle - no active task';
+        var idle = !j.state || j.state === 'Idle' || !j.mode;
+        apply(text, idle, j.bot || '');
+      })
+      .catch(function(){ /* offline file mode: keep generated snapshot */ });
+  }
+  poll();
+  setInterval(poll, 3000);
+})();
+</script>
 <main>
+  <div class="ctrl" id="remotePanel">
+    <h2>Remote control</h2>
+    <p class="note">Works only while the script is running and LAN stats server is ON (same network). Anyone on your LAN who opens this page can send commands. Use only on trusted networks.</p>
+    <p class="note">Farm seconds field is used only for Farm buttons. Unlock / Scan ignore it. Invalid text is rejected; empty = default duration from script settings.</p>
+    <div class="row">
+      <button type="button" class="danger" onclick="sendCmd('pause')">Pause</button>
+      <button type="button" class="ok" onclick="sendCmd('resume')">Resume</button>
+      <button type="button" class="danger" onclick="sendCmd('stop')">Stop</button>
+      <button type="button" onclick="sendCmd('refresh')">Refresh report</button>
+    </div>
+    <div class="row">
+      <label class="note">Active bot</label>
+      <select id="botSelect">$botOptionsHtml</select>
+      <button type="button" onclick="setBot()">Set active bot</button>
+    </div>
+    <div class="row">
+      <button type="button" onclick="sendCmd('scan')">Scan library</button>
+      <button type="button" onclick="sendCmd('unlock_incomplete')">Unlock incomplete</button>
+      <button type="button" onclick="sendCmd('unlock_all')">Unlock ALL</button>
+    </div>
+    <div class="row">
+      <span class="note">Farm sec:</span>
+      <input id="farmSeconds" type="text" placeholder="e.g. 300" title="Only for Farm. Empty = default duration from script settings." style="width:110px"/>
+      <button type="button" onclick="sendCmd('farm_library', document.getElementById('farmSeconds').value)">Farm ALL library</button>
+    </div>
+    <div class="row">
+      <input id="appIds" type="text" placeholder="AppIDs: 730,570,440" style="min-width:220px;flex:1"/>
+      <button type="button" onclick="sendCmd('unlock_appids', document.getElementById('appIds').value)">Unlock AppIDs</button>
+      <button type="button" onclick="farmAppIds()">Farm AppIDs</button>
+    </div>
+    <div id="cmdOut"></div>
+  </div>
+  <script>
+  function sendCmd(action, arg) {
+    var out = document.getElementById('cmdOut');
+    var allowed = {
+      pause:1, resume:1, stop:1, refresh:1, set_bot:1,
+      scan:1, unlock_incomplete:1, unlock_all:1, farm_library:1,
+      unlock_appids:1, farm_appids:1
+    };
+    if (!allowed[action]) { out.textContent = 'Blocked: unknown action'; return; }
+    arg = (arg == null ? '' : String(arg)).slice(0, 2000);
+    // Client-side filter: keep only safe characters
+    arg = arg.replace(/[^0-9A-Za-z.,;|_ -]/g, '');
+    if (action === 'farm_library' && arg && !/^\d{1,7}$/.test(arg.trim())) {
+      out.textContent = 'Farm seconds must be a number (or leave empty for default).';
+      return;
+    }
+    if ((action === 'unlock_appids' || action === 'farm_appids') && arg) {
+      // farm_appids may be "ids|seconds"
+      var parts = arg.split('|');
+      var ids = parts[0] || '';
+      if (!/[0-9]/.test(ids)) {
+        out.textContent = 'Enter at least one numeric AppID.';
+        return;
+      }
+    }
+    out.textContent = 'Sending ' + action + '...';
+    var url = 'api/command?action=' + encodeURIComponent(action);
+    if (arg) url += '&arg=' + encodeURIComponent(arg);
+    fetch(url, { method: 'POST', cache: 'no-store' })
+      .then(function(r){ return r.json(); })
+      .then(function(j){
+        if (!j || !j.ok) { out.textContent = 'Error: ' + (j && j.error ? j.error : 'failed'); return; }
+        out.textContent = 'Queued: ' + j.action + ' (id ' + j.id + '). Script must be in main menu for start-tasks; Pause/Resume/Stop work during tasks.';
+        // poll result a few times
+        var n = 0;
+        var t = setInterval(function(){
+          n++;
+          fetch('api/result?id=' + encodeURIComponent(j.id), { cache: 'no-store' })
+            .then(function(r){ return r.json(); })
+            .then(function(res){
+              if (res && res.status && res.status !== 'pending') {
+                out.textContent = res.status.toUpperCase() + ': ' + (res.message || '');
+                clearInterval(t);
+              }
+            }).catch(function(){});
+          if (n > 20) clearInterval(t);
+        }, 500);
+      })
+      .catch(function(e){
+        out.textContent = 'Remote control needs LAN server (open this page via http://IP:port, not as a local file).';
+      });
+  }
+  function setBot() {
+    var v = document.getElementById('botSelect').value;
+    sendCmd('set_bot', v);
+  }
+  function farmAppIds() {
+    var ids = (document.getElementById('appIds').value || '').trim();
+    var sec = (document.getElementById('farmSeconds').value || '').trim();
+    if (!ids) { document.getElementById('cmdOut').textContent = 'Enter AppIDs first.'; return; }
+    var arg = ids;
+    if (sec && /^\d+$/.test(sec)) { arg = ids + '|' + sec; }
+    sendCmd('farm_appids', arg);
+  }
+  </script>
+
   <h2>Bots overview</h2>
   <div class="grid">
     $($botCards -join "`n")
   </div>
 
   <h2>Incomplete (from cache)</h2>
-  <table>
-    <tr><th>Bot</th><th>AppID</th><th>Progress</th><th>Last check</th></tr>
-    $(if ($incompleteRows.Count) { ($incompleteRows | Select-Object -First 200) -join "`n" } else { '<tr><td colspan="4" class="muted">None</td></tr>' })
-  </table>
+  <p class="muted">Expand a bot to view its incomplete list.</p>
+  $($incompleteSpoilers -join "`n")
 
   <h2>Incomplete lists (files)</h2>
   $($incSection -join "`n")
@@ -2493,6 +3298,7 @@ Load-Config
 Ensure-BotsConfigured
 Load-Cache
 Load-FailCounts
+Set-ActivityStatus -State 'Idle' -Detail ''
 if (Test-StatsHttpEnabled) {
     Write-Status ('LAN stats server setting is ON - starting port {0}...' -f (Get-ConfiguredHttpPort)) 'DarkYellow'
     $null = Start-StatsHttpServer
@@ -2517,7 +3323,7 @@ while ($true) {
 
     Clear-Host
     Write-Status '========================================================' 'Cyan'
-    Write-Status '     ASF Achievements + Play Manager v1.2' 'Cyan'
+    Write-Status '     ASF Achievements + Play Manager v1.3' 'Cyan'
     Write-Status '     github.com/HongHu6996/ASFSteamAchievementsUnlocker' 'DarkGray'
     Write-Status '========================================================' 'Cyan'
     Write-Status ('Active bot: {0}' -f (Get-ActiveBotName)) 'Green'
@@ -2548,7 +3354,50 @@ while ($true) {
     Write-Status 'Tip: type B to return to previous menu.' 'DarkGray'
     Write-Status ''
 
-    $choice = Read-Host 'Select function'
+    try { Process-RemoteCommands -AllowStartTasks } catch {}
+    $choice = $null
+    if ($script:RemoteMenuChoice) {
+        $choice = [string]$script:RemoteMenuChoice
+        $script:RemoteMenuChoice = $null
+        Write-Status ('Remote command -> menu {0}' -f $choice) 'Cyan'
+    } else {
+        # Non-blocking-ish wait: poll remote every 0.4s while waiting for keyboard line
+        Write-Host 'Select function: ' -NoNewline
+        $buf = ''
+        while ($true) {
+            try { Process-RemoteCommands -AllowStartTasks } catch {}
+            if ($script:RemoteMenuChoice) {
+                $choice = [string]$script:RemoteMenuChoice
+                $script:RemoteMenuChoice = $null
+                Write-Host ''
+                Write-Status ('Remote command -> menu {0}' -f $choice) 'Cyan'
+                break
+            }
+            while ([Console]::KeyAvailable) {
+                $k = [Console]::ReadKey($true)
+                if ($k.Key -eq 'Enter') {
+                    Write-Host ''
+                    $choice = $buf
+                    break
+                }
+                if ($k.Key -eq 'Backspace') {
+                    if ($buf.Length -gt 0) {
+                        $buf = $buf.Substring(0, $buf.Length - 1)
+                        Write-Host "`b `b" -NoNewline
+                    }
+                    continue
+                }
+                $ch = $k.KeyChar
+                if ($null -ne $ch -and [int][char]$ch -ge 32) {
+                    $buf += $ch
+                    Write-Host $ch -NoNewline
+                }
+            }
+            if ($null -ne $choice) { break }
+            Start-Sleep -Milliseconds 400
+        }
+        if ($null -eq $choice) { $choice = $buf }
+    }
 
     try {
         switch ($choice) {
@@ -2567,14 +3416,20 @@ while ($true) {
                     Write-Status 'No incomplete list. Scanning first...' 'Yellow'
                     $targets = Scan-LibraryForBot $bot
                 }
-                $play = Read-Host 'Short-launch before unlock? (Y/N, default N, B=back)'
-                if (Test-IsBack $play) { $script:WentBack = $true; continue }
-                $withPlay = $play -match '^[Yy]'
+                $withPlay = $false
                 $sec = $script:Settings.DefaultPlaySeconds
-                if ($withPlay) {
-                    $in = Read-Host ('Play seconds (default {0}, B=back)' -f $sec)
-                    if (Test-IsBack $in) { $script:WentBack = $true; continue }
-                    if ($in -match '^\d+$') { $sec = [int]$in }
+                if ($script:RemoteAutoConfirm) {
+                    $script:RemoteAutoConfirm = $false
+                    $withPlay = $false
+                } else {
+                    $play = Read-Host 'Short-launch before unlock? (Y/N, default N, B=back)'
+                    if (Test-IsBack $play) { $script:WentBack = $true; continue }
+                    $withPlay = $play -match '^[Yy]'
+                    if ($withPlay) {
+                        $in = Read-Host ('Play seconds (default {0}, B=back)' -f $sec)
+                        if (Test-IsBack $in) { $script:WentBack = $true; continue }
+                        if ($in -match '^\d+$') { $sec = [int]$in }
+                    }
                 }
                 Do-UnlockForBot -bot $bot -targets $targets -withPlay $withPlay -playSeconds $sec
                 Pause-AfterAction
@@ -2587,7 +3442,13 @@ while ($true) {
                 Write-Status 'Enter AppID(s) to unlock achievements for (comma-separated for several):' 'Cyan'
                 Write-Status 'Uses ASFAchievementManager: aset <bot> <appid> *' 'DarkGray'
                 Write-Status 'Type B to go back.' 'DarkGray'
-                $raw = Read-Host 'AppIDs'
+                if ($script:RemoteMenuArgs) {
+                    $raw = [string]$script:RemoteMenuArgs
+                    $script:RemoteMenuArgs = $null
+                    Write-Status ('Remote AppIDs: {0}' -f $raw) 'Cyan'
+                } else {
+                    $raw = Read-Host 'AppIDs'
+                }
                 if (Test-IsBack $raw) {
                     $script:WentBack = $true
                     continue
@@ -2607,14 +3468,20 @@ while ($true) {
                     continue
                 }
                 Write-Status ('Will unlock achievements for {0} AppID(s) on {1}: {2}' -f $targets.Count, $bot.Name, ($targets -join ', ')) 'Green'
-                $play = Read-Host 'Short-launch before unlock? (Y/N, default N, B=back)'
-                if (Test-IsBack $play) { $script:WentBack = $true; continue }
-                $withPlay = $play -match '^[Yy]'
+                $withPlay = $false
                 $sec = $script:Settings.DefaultPlaySeconds
-                if ($withPlay) {
-                    $in = Read-Host ('Play seconds (default {0}, B=back)' -f $sec)
-                    if (Test-IsBack $in) { $script:WentBack = $true; continue }
-                    if ($in -match '^\d+$') { $sec = [int]$in }
+                if ($script:RemoteAutoConfirm) {
+                    $script:RemoteAutoConfirm = $false
+                    $withPlay = $false
+                } else {
+                    $play = Read-Host 'Short-launch before unlock? (Y/N, default N, B=back)'
+                    if (Test-IsBack $play) { $script:WentBack = $true; continue }
+                    $withPlay = $play -match '^[Yy]'
+                    if ($withPlay) {
+                        $in = Read-Host ('Play seconds (default {0}, B=back)' -f $sec)
+                        if (Test-IsBack $in) { $script:WentBack = $true; continue }
+                        if ($in -match '^\d+$') { $sec = [int]$in }
+                    }
                 }
                 Do-UnlockForBot -bot $bot -targets $targets -withPlay $withPlay -playSeconds $sec
                 Pause-AfterAction
@@ -2649,14 +3516,20 @@ while ($true) {
                     Pause-AfterAction
                     continue
                 }
-                $play = Read-Host 'Short-launch before unlock? (Y/N, default N, B=back)'
-                if (Test-IsBack $play) { $script:WentBack = $true; continue }
-                $withPlay = $play -match '^[Yy]'
+                $withPlay = $false
                 $sec = $script:Settings.DefaultPlaySeconds
-                if ($withPlay) {
-                    $in = Read-Host ('Play seconds (default {0}, B=back)' -f $sec)
-                    if (Test-IsBack $in) { $script:WentBack = $true; continue }
-                    if ($in -match '^\d+$') { $sec = [int]$in }
+                if ($script:RemoteAutoConfirm) {
+                    $script:RemoteAutoConfirm = $false
+                    $withPlay = $false
+                } else {
+                    $play = Read-Host 'Short-launch before unlock? (Y/N, default N, B=back)'
+                    if (Test-IsBack $play) { $script:WentBack = $true; continue }
+                    $withPlay = $play -match '^[Yy]'
+                    if ($withPlay) {
+                        $in = Read-Host ('Play seconds (default {0}, B=back)' -f $sec)
+                        if (Test-IsBack $in) { $script:WentBack = $true; continue }
+                        if ($in -match '^\d+$') { $sec = [int]$in }
+                    }
                 }
                 Do-UnlockForBot -bot $bot -targets $targets -withPlay $withPlay -playSeconds $sec
                 Pause-AfterAction
@@ -2664,7 +3537,13 @@ while ($true) {
             '5' {
                 Write-Status 'Enter AppIDs separated by comma (example: 730,570,440):' 'Cyan'
                 Write-Status 'Type B to go back.' 'DarkGray'
-                $raw = Read-Host 'AppIDs'
+                if ($script:RemoteMenuArgs) {
+                    $raw = [string]$script:RemoteMenuArgs
+                    $script:RemoteMenuArgs = $null
+                    Write-Status ('Remote AppIDs: {0}' -f $raw) 'Cyan'
+                } else {
+                    $raw = Read-Host 'AppIDs'
+                }
                 if (Test-IsBack $raw) {
                     $script:WentBack = $true
                     continue
@@ -2689,12 +3568,21 @@ while ($true) {
                 if ($null -eq $bot) { Write-Status 'No active bot. Use menu 8.' 'Red'; Start-Sleep -Seconds 1; continue }
                 Write-Status ('Using active bot: {0}' -f $bot.Name) 'Green'
 
-                Write-Status 'Duration seconds (60=1min, 300=5min, 1800=30min, 7200=2h)' 'DarkGray'
-                $in = Read-Host ('Seconds (default {0}, B=back)' -f $script:Settings.DefaultPlaySeconds)
-                if (Test-IsBack $in) { $script:WentBack = $true; continue }
                 $sec = [int]$script:Settings.DefaultPlaySeconds
-                if ($in -match '^\d+$') {
-                    $sec = [Math]::Max([int]$script:Settings.MinSafePlaySeconds, [int]$in)
+                if ($script:RemoteAutoConfirm) {
+                    $script:RemoteAutoConfirm = $false
+                    if ($null -ne $script:RemoteFarmSeconds -and [int]$script:RemoteFarmSeconds -gt 0) {
+                        $sec = [Math]::Max([int]$script:Settings.MinSafePlaySeconds, [int]$script:RemoteFarmSeconds)
+                        $script:RemoteFarmSeconds = $null
+                    }
+                    Write-Status ('Remote: farm duration {0}s' -f $sec) 'Cyan'
+                } else {
+                    Write-Status 'Duration seconds (60=1min, 300=5min, 1800=30min, 7200=2h)' 'DarkGray'
+                    $in = Read-Host ('Seconds (default {0}, B=back)' -f $script:Settings.DefaultPlaySeconds)
+                    if (Test-IsBack $in) { $script:WentBack = $true; continue }
+                    if ($in -match '^\d+$') {
+                        $sec = [Math]::Max([int]$script:Settings.MinSafePlaySeconds, [int]$in)
+                    }
                 }
 
                 $farmBots = New-Object System.Collections.ArrayList
@@ -2721,12 +3609,21 @@ while ($true) {
                     continue
                 }
                 Write-Status ('Library of {0}: {1} games' -f $bot.Name, $targets.Count) 'Magenta'
-                Write-Status 'Duration seconds per chunk (60=1min, 300=5min, 1800=30min)' 'DarkGray'
-                $in = Read-Host ('Seconds (default {0}, B=back)' -f $script:Settings.DefaultPlaySeconds)
-                if (Test-IsBack $in) { $script:WentBack = $true; continue }
                 $sec = [int]$script:Settings.DefaultPlaySeconds
-                if ($in -match '^\d+$') {
-                    $sec = [Math]::Max([int]$script:Settings.MinSafePlaySeconds, [int]$in)
+                if ($script:RemoteAutoConfirm) {
+                    $script:RemoteAutoConfirm = $false
+                    if ($null -ne $script:RemoteFarmSeconds -and [int]$script:RemoteFarmSeconds -gt 0) {
+                        $sec = [Math]::Max([int]$script:Settings.MinSafePlaySeconds, [int]$script:RemoteFarmSeconds)
+                        $script:RemoteFarmSeconds = $null
+                    }
+                    Write-Status ('Remote: farm duration {0}s per chunk' -f $sec) 'Cyan'
+                } else {
+                    Write-Status 'Duration seconds per chunk (60=1min, 300=5min, 1800=30min)' 'DarkGray'
+                    $in = Read-Host ('Seconds (default {0}, B=back)' -f $script:Settings.DefaultPlaySeconds)
+                    if (Test-IsBack $in) { $script:WentBack = $true; continue }
+                    if ($in -match '^\d+$') {
+                        $sec = [Math]::Max([int]$script:Settings.MinSafePlaySeconds, [int]$in)
+                    }
                 }
 
                 $farmBots = New-Object System.Collections.ArrayList
