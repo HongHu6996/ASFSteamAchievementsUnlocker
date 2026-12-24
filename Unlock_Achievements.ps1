@@ -15,10 +15,10 @@ $DefaultSettings = @{
     IpcPassword              = ''
     MinDelaySeconds          = 3.5
     MaxDelaySeconds          = 5.5
-    AfterPlayDelaySeconds    = 18
+    AfterPlayDelaySeconds    = 10
     MaxConcurrentPlay        = 6
     LibraryFarmBatchSize     = 5
-    LibraryFarmChunkPause    = 120
+    LibraryFarmChunkPause    = 15
     DefaultPlaySeconds       = 8
     MinSafePlaySeconds       = 5
     AutoResumeBot            = $true
@@ -293,6 +293,25 @@ function Load-Config {
                 }
             }
             Ensure-ActiveBotIndex
+            # Auto-migrate old long pauses so user does not edit JSON by hand
+            $cfgDirty = $false
+            try {
+                $cp = [int]$script:Settings.LibraryFarmChunkPause
+                if ($cp -ge 60) {
+                    $script:Settings.LibraryFarmChunkPause = 15
+                    $cfgDirty = $true
+                }
+            } catch {}
+            try {
+                $apd = [double]$script:Settings.AfterPlayDelaySeconds
+                if ($apd -ge 18) {
+                    $script:Settings.AfterPlayDelaySeconds = 10
+                    $cfgDirty = $true
+                }
+            } catch {}
+            if ($cfgDirty) {
+                try { Save-Config } catch {}
+            }
             return
         } catch {
             Write-Status ('Config load error: {0}' -f $_.Exception.Message) 'Yellow'
@@ -2857,8 +2876,10 @@ function Generate-HtmlReport {
     }
 
     $unlockedRows = New-Object System.Collections.Generic.List[string]
+    $unlockedByBot = @{}
     $incompleteRows = New-Object System.Collections.Generic.List[string]
     $incompleteByBot = @{}
+    $failByBot = @{}
 
     foreach ($key in @($script:Cache.games.Keys)) {
         $parts = $key -split ':', 2
@@ -2890,8 +2911,13 @@ function Generate-HtmlReport {
         }
         if ($e.lastUnlock) {
             $perBot[$sid].Unlocked++
-            $unlockedRows.Add(('<tr><td>{0}</td><td>{1}</td><td>{2}</td><td>{3}</td><td>{4}/{5}</td></tr>' -f `
-                ($perBot[$sid].Name), $appid, $e.lastUnlock, $status, $ach, $st))
+            $bn = [string]$perBot[$sid].Name
+            $row = ('<tr><td>{0}</td><td>{1}</td><td>{2}</td><td>{3}/{4}</td></tr>' -f $appid, $e.lastUnlock, $status, $ach, $st)
+            $unlockedRows.Add($row)
+            if (-not $unlockedByBot.ContainsKey($bn)) {
+                $unlockedByBot[$bn] = New-Object System.Collections.Generic.List[string]
+            }
+            [void]$unlockedByBot[$bn].Add($row)
         }
         if ($status -eq 'incomplete') {
             $row = ('<tr><td>{0}</td><td>{1}/{2}</td><td>{3}</td></tr>' -f $appid, $ach, $st, $e.lastCheck)
@@ -2910,33 +2936,56 @@ function Generate-HtmlReport {
         $cnt = [int]$script:FailCounts[$fk]
         if ($cnt -le 0) { continue }
         $fp = $fk -split ':', 2
-        $failRows.Add(('<tr><td>{0}</td><td>{1}</td><td>{2}</td></tr>' -f $fp[0], $(if ($fp.Count -gt 1) { $fp[1] } else { '' }), $cnt))
+        $sidF = $fp[0]
+        $appF = $(if ($fp.Count -gt 1) { $fp[1] } else { '' })
+        $bnF = $sidF
+        if ($perBot.ContainsKey($sidF)) { $bnF = [string]$perBot[$sidF].Name }
+        $row = ('<tr><td>{0}</td><td>{1}</td></tr>' -f $appF, $cnt)
+        $failRows.Add(('<tr><td>{0}</td><td>{1}</td><td>{2}</td></tr>' -f $bnF, $appF, $cnt))
+        if (-not $failByBot.ContainsKey($bnF)) {
+            $failByBot[$bnF] = New-Object System.Collections.Generic.List[string]
+        }
+        [void]$failByBot[$bnF].Add($row)
     }
 
-    # Recent log
+    # Recent log (group by bot for spoilers)
     $logRows = New-Object System.Collections.Generic.List[string]
+    $logByBot = @{}
     $logPath = Get-Path 'LogFile'
     if (Test-Path $logPath) {
         $lines = Get-Content $logPath -Encoding UTF8 -ErrorAction SilentlyContinue
         if ($lines.Count -gt 1) {
-            $tail = $lines | Select-Object -Last 80
+            $tail = $lines | Select-Object -Last 200
             foreach ($ln in $tail) {
                 if ($ln -match '^timestamp') { continue }
                 $cols = $ln -split ',', 6
                 if ($cols.Count -ge 5) {
-                    $logRows.Add(('<tr><td>{0}</td><td>{1}</td><td>{2}</td><td>{3}</td><td>{4}</td><td>{5}</td></tr>' -f `
-                        $cols[0], $cols[1], $cols[2], $cols[3], $cols[4], ($cols[5] -replace '"', '')))
+                    $bn = [string]$cols[1]
+                    if ([string]::IsNullOrWhiteSpace($bn)) { $bn = 'unknown' }
+                    $row = ('<tr><td>{0}</td><td>{1}</td><td>{2}</td><td>{3}</td><td>{4}</td></tr>' -f `
+                        $cols[0], $cols[2], $cols[3], $cols[4], ($cols[5] -replace '"', ''))
+                    $logRows.Add($row)
+                    if (-not $logByBot.ContainsKey($bn)) {
+                        $logByBot[$bn] = New-Object System.Collections.Generic.List[string]
+                    }
+                    [void]$logByBot[$bn].Add($row)
                 }
             }
         }
     }
 
-    # Incomplete files
+    # Incomplete files (spoiler per bot)
     $incSection = New-Object System.Collections.Generic.List[string]
     foreach ($b in $bots) {
         $incPath = Join-Path $scriptDir ('incomplete_{0}.txt' -f $b.Name)
         $ids = Load-IdList $incPath
-        $incSection.Add(('<h3>{0} - {1} AppIDs</h3><p class="muted">{2}</p>' -f $b.Name, $ids.Count, (($ids | Select-Object -First 40) -join ', ')))
+        $safeBn = ([string]$b.Name) -replace '[<>&"]', ''
+        $preview = (($ids | Select-Object -First 80) -join ', ')
+        if ($ids.Count -eq 0) {
+            $incSection.Add(('<details class="spoiler"><summary><b>{0}</b> - 0 AppIDs</summary><p class="muted">Empty</p></details>' -f $safeBn))
+        } else {
+            $incSection.Add(('<details class="spoiler"><summary><b>{0}</b> - {1} AppIDs</summary><p class="muted" style="word-break:break-all">{2}</p></details>' -f $safeBn, $ids.Count, $preview))
+        }
     }
 
     # Can unlock now = remaining achievements for games that Unlock incomplete would process:
@@ -2990,19 +3039,57 @@ function Generate-HtmlReport {
         [void]$botCards.Add('<p class="muted">No bots / cache empty. Run Scan library first.</p>')
     }
 
-    $incompleteSpoilers = New-Object System.Collections.Generic.List[string]
-    if ($incompleteByBot.Count -eq 0) {
-        [void]$incompleteSpoilers.Add('<p class="muted">None</p>')
-    } else {
-        foreach ($bn in ($incompleteByBot.Keys | Sort-Object)) {
-            $rows = $incompleteByBot[$bn]
-            $safeBn = ([string]$bn) -replace '[<>&"]', ''
-            $block = '<details class="spoiler"><summary><b>{0}</b> - {1} incomplete game(s)</summary>' -f $safeBn, $rows.Count
-            $block += '<table><tr><th>AppID</th><th>Progress</th><th>Last check</th></tr>'
-            $block += (($rows | Select-Object -First 500) -join "`n")
-            $block += '</table></details>'
-            [void]$incompleteSpoilers.Add($block)
+    function Build-BotSpoilers($map, [string]$emptyText, [string]$countLabel, [string]$tableHeader, [int]$maxRows = 500) {
+        $list = New-Object System.Collections.Generic.List[string]
+        if ($null -eq $map -or $map.Count -eq 0) {
+            [void]$list.Add(('<p class="muted">{0}</p>' -f $emptyText))
+            return $list
         }
+        foreach ($bn in ($map.Keys | Sort-Object)) {
+            $rows = $map[$bn]
+            $safeBn = ([string]$bn) -replace '[<>&"]', ''
+            $cnt = 0
+            try { $cnt = @($rows).Count } catch { $cnt = 0 }
+            $block = '<details class="spoiler"><summary><b>{0}</b> - {1} {2}</summary>' -f $safeBn, $cnt, $countLabel
+            $block += $tableHeader
+            $block += (($rows | Select-Object -First $maxRows) -join "`n")
+            if ($tableHeader -match '<table') { $block += '</table>' }
+            $block += '</details>'
+            [void]$list.Add($block)
+        }
+        return $list
+    }
+
+    $incompleteSpoilers = Build-BotSpoilers $incompleteByBot 'None' 'incomplete game(s)' '<table><tr><th>AppID</th><th>Progress</th><th>Last check</th></tr>'
+    $unlockedSpoilers = Build-BotSpoilers $unlockedByBot 'No unlocks recorded yet' 'unlock(s)' '<table><tr><th>AppID</th><th>When (UTC)</th><th>Status</th><th>Progress</th></tr>'
+    $failSpoilers = Build-BotSpoilers $failByBot 'None' 'fail entr(y/ies)' '<table><tr><th>AppID</th><th>Fails</th></tr>'
+    $logSpoilers = Build-BotSpoilers $logByBot 'No log yet' 'log row(s)' '<table><tr><th>Time</th><th>AppID</th><th>Action</th><th>OK</th><th>Message</th></tr>' 120
+
+    # Server-side tags: SteamID64|AppID -> spoiler per bot
+    $ssByBot = @{}
+    foreach ($tag in @($ssList)) {
+        $s = [string]$tag
+        if ([string]::IsNullOrWhiteSpace($s)) { continue }
+        $parts = $s -split '\|', 2
+        $sidSs = $parts[0]
+        $appSs = $(if ($parts.Count -gt 1) { $parts[1] } else { $s })
+        $bnSs = $sidSs
+        if ($perBot.ContainsKey($sidSs)) { $bnSs = [string]$perBot[$sidSs].Name }
+        $row = ('<tr><td>{0}</td><td class="muted">{1}</td></tr>' -f $appSs, $s)
+        if (-not $ssByBot.ContainsKey($bnSs)) {
+            $ssByBot[$bnSs] = New-Object System.Collections.Generic.List[string]
+        }
+        [void]$ssByBot[$bnSs].Add($row)
+    }
+    $ssSpoilers = Build-BotSpoilers $ssByBot 'None' 'problem game(s)' '<table><tr><th>AppID</th><th>Tag</th></tr>'
+
+    # Blacklist is global (not per-bot) — still wrap in one spoiler so long lists collapse
+    $blSpoiler = ''
+    if ($blList.Count -eq 0) {
+        $blSpoiler = '<p class="muted">None</p>'
+    } else {
+        $tags = ($blList | ForEach-Object { "<span class='tag'>$_</span>" }) -join ' '
+        $blSpoiler = ('<details class="spoiler"><summary><b>Global blacklist</b> - {0} AppID(s)</summary><p>{1}</p></details>' -f $blList.Count, $tags)
     }
 
     # Live activity text for offline snapshot
@@ -3313,28 +3400,23 @@ $(if ($httpEnabled -and $primaryLan -ne '#') { "      <a class=`"gh gh-lan`" hre
   $($incSection -join "`n")
 
   <h2>Recent unlocks (cache lastUnlock)</h2>
-  <table>
-    <tr><th>Bot</th><th>AppID</th><th>When (UTC)</th><th>Status</th><th>Progress</th></tr>
-    $(if ($unlockedRows.Count) { ($unlockedRows | Select-Object -Last 100) -join "`n" } else { '<tr><td colspan="5" class="muted">No unlocks recorded yet</td></tr>' })
-  </table>
+  <p class="muted">Expand a bot to view its recent unlocks.</p>
+  $($unlockedSpoilers -join "`n")
 
   <h2>Fail counts</h2>
-  <table>
-    <tr><th>SteamID64</th><th>AppID</th><th>Fails</th></tr>
-    $(if ($failRows.Count) { $failRows -join "`n" } else { '<tr><td colspan="3" class="muted">None</td></tr>' })
-  </table>
+  <p class="muted">Expand a bot to view fail counts.</p>
+  $($failSpoilers -join "`n")
 
   <h2>Server-side / problem list</h2>
-  <p>$(($ssList | ForEach-Object { "<span class='tag'>$_</span>" }) -join ' ')</p>
+  <p class="muted">Expand a bot to view problem AppIDs.</p>
+  $($ssSpoilers -join "`n")
 
   <h2>Blacklist</h2>
-  <p>$(($blList | ForEach-Object { "<span class='tag'>$_</span>" }) -join ' ')</p>
+  $blSpoiler
 
   <h2>CSV log (last rows)</h2>
-  <table>
-    <tr><th>Time</th><th>Bot</th><th>AppID</th><th>Action</th><th>OK</th><th>Message</th></tr>
-    $(if ($logRows.Count) { $logRows -join "`n" } else { '<tr><td colspan="6" class="muted">No log yet</td></tr>' })
-  </table>
+  <p class="muted">Expand a bot to view recent log rows.</p>
+  $($logSpoilers -join "`n")
 </main>
 <footer>Local report from achievement_cache.json, fail_counts.json, unlock_log.csv, incomplete_*.txt</footer>
 </body>
@@ -3432,7 +3514,7 @@ while ($true) {
 
     Clear-Host
     Write-Status '========================================================' 'Cyan'
-    Write-Status '     ASF Achievements + Play Manager v1.3' 'Cyan'
+    Write-Status '     ASF Achievements + Play Manager v1.4' 'Cyan'
     Write-Status '     github.com/HongHu6996/ASFSteamAchievementsUnlocker' 'DarkGray'
     Write-Status '========================================================' 'Cyan'
     Write-Status ('Active bot: {0}' -f (Get-ActiveBotName)) 'Green'
